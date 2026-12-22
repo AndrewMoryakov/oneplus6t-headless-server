@@ -12,8 +12,8 @@ What you get on top of the stock `sxmo-de-sway` image:
 - a sound played three times after boot (`boot-beep`, the ALSA test sample),
   so you know it is up without a screen
 - no auto-suspend
-- modem services masked: no SIM, mobile data or calls. Sensors go through the
-  `hexagonrpcd` services, so do not expect them either
+- modem services masked: no SIM, mobile data or calls. The `hexagonrpcd`
+  services are masked too, I have not checked what that does to the sensors
 - Wi-Fi still works, the three services it needs are left on
 
 ## Prepare the image
