@@ -1,0 +1,146 @@
+//! A change that could lock someone out undoes itself unless it is kept: a
+//! timer for the running system and a unit for the case of a reboot.
+use crate::util::*;
+
+pub const STATE: &str = "/var/lib/phone-panel";
+pub const SECONDS: u64 = 90;
+
+pub struct Change {
+    /// "sshd" or "nft": names the state files and units
+    pub name: &'static str,
+    /// the file the change is made to
+    pub file: &'static str,
+    /// the service that reads it
+    pub service: &'static str,
+    /// "Before" or "After" that service, for the unit that undoes at boot
+    pub order: &'static str,
+    /// timer unit for the running system
+    pub timer: &'static str,
+    /// unit that undoes the change at boot
+    pub boot: &'static str,
+}
+
+impl Change {
+    fn pending_path(&self) -> String {
+        format!("{STATE}/{}-pending", self.name)
+    }
+    fn previous_path(&self) -> String {
+        format!("{STATE}/{}-previous", self.name)
+    }
+    fn script_path(&self) -> String {
+        format!("{STATE}/{}-revert.sh", self.name)
+    }
+
+    pub fn script(&self) -> String {
+        let (previous, pending) = (self.previous_path(), self.pending_path());
+        let (file, service) = (self.file, self.service);
+        format!(
+            "#!/bin/sh\n\
+             # restores what the panel replaced, unless the change was confirmed\n\
+             if [ -f {previous} ]; then cp {previous} {file}; else rm -f {file}; fi\n\
+             rm -f {previous} {pending}\n\
+             # never wait here: at boot this runs before {service}, and waiting would deadlock.\n\
+             # A service that is not running yet is left alone.\n\
+             systemctl --no-block try-reload-or-restart {service}\n"
+        )
+    }
+
+    fn boot_unit(&self) -> String {
+        format!(
+            "[Unit]\n\
+             Description=Undo a {name} change the panel left unconfirmed\n\
+             ConditionPathExists={pending}\n\
+             {order}={service}.service\n\n\
+             [Service]\nType=oneshot\nExecStart=/bin/sh {script}\n\n\
+             [Install]\nWantedBy=multi-user.target\n",
+            name = self.name,
+            pending = self.pending_path(),
+            service = self.service,
+            order = self.order,
+            script = self.script_path(),
+        )
+    }
+
+    pub fn is_pending(&self) -> bool {
+        exists(&self.pending_path())
+    }
+
+    /// Seconds left to confirm, negative when the time is over.
+    pub fn left(&self) -> Option<i64> {
+        rd(self.pending_path())?.parse::<f64>().ok().map(|until| (until - now()) as i64)
+    }
+
+    /// Call after the file has been changed and checked, before the service
+    /// rereads it: the way back has to be armed first.
+    pub fn arm(&self, previous: Option<&str>) -> R<()> {
+        std::fs::create_dir_all(STATE).map_err(|e| e.to_string())?;
+        put(&self.previous_path(), previous)?;
+        private_write(&self.pending_path(), format!("{}\n", now() as u64 + SECONDS).as_bytes())?;
+        let _ = run(&["systemctl", "stop", &format!("{}.timer", self.timer)], 30);
+        let _ = run(&["systemctl", "reset-failed", &format!("{}.service", self.timer)], 30);
+        private_write(&self.script_path(), self.script().as_bytes())?;
+        private_write(&format!("/etc/systemd/system/{}", self.boot), self.boot_unit().as_bytes())?;
+        check(&["systemctl", "daemon-reload"], 60)?;
+        check(&["systemctl", "enable", self.boot], 60)?;
+        check(
+            &[
+                "systemd-run",
+                &format!("--unit={}", self.timer),
+                "--collect",
+                &format!("--on-active={SECONDS}s"),
+                "--timer-property=AccuracySec=1s",
+                "/bin/sh",
+                &self.script_path(),
+            ],
+            60,
+        )?;
+        Ok(())
+    }
+
+    /// Forget the pending change after it failed to apply.
+    pub fn abandon(&self) {
+        let _ = put(&self.pending_path(), None);
+        let _ = put(&self.previous_path(), None);
+    }
+
+    pub fn confirm(&self) -> R<()> {
+        if !self.is_pending() {
+            return Err("too late: the previous settings are already back".into());
+        }
+        check(&["systemctl", "stop", &format!("{}.timer", self.timer)], 60)?;
+        self.abandon();
+        Ok(())
+    }
+
+    pub fn revert(&self) -> R<()> {
+        if self.is_pending() {
+            let _ = run(&["systemctl", "stop", &format!("{}.timer", self.timer)], 30);
+            check(&["/bin/sh", "-c", &self.script()], 60)?;
+        }
+        Ok(())
+    }
+
+    /// The timer was lost, for example by a reboot: undo now.
+    pub fn catch_up(&self) -> Option<u64> {
+        match self.left() {
+            Some(left) if left < -10 => {
+                let _ = run(&["/bin/sh", "-c", &self.script()], 60);
+                None
+            }
+            Some(left) => Some(left.max(0) as u64),
+            None => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_way_back_never_waits_for_the_service() {
+        let change = Change { name: "sshd", file: "/x", service: "sshd", order: "Before", timer: "t", boot: "b.service" };
+        assert!(change.script().contains("systemctl --no-block try-reload-or-restart sshd"));
+        assert!(change.boot_unit().contains("Before=sshd.service"));
+    }
+}

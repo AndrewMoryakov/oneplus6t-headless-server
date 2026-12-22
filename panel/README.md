@@ -8,36 +8,70 @@ screen.
   load, memory, network, Wi-Fi signal, and what needs attention
 - **Hardware**: cores, temperature sensors, battery and charger, coprocessors,
   flash LEDs and backlight
+- **Battery**: charge and power over hours or days from the phone's own
+  records, time left when there is enough to judge by, the level at which the
+  phone powers itself off
 - **Network**: interfaces, Wi-Fi scan, join and forget, listening ports
 - **SSH**: sign-in settings, authorized keys, who is connected, sign-in history,
   the phone user's password
 - **Services, processes, logs**
+- **My programs**: your own commands started at boot, every few minutes or at
+  set times, with their log, and firewall ports opened for them
 - **Console**: run a command on the phone and read its output, as the user or root
 - **Kernel**: CPU and GPU governors, frequency limits, I/O scheduler, sysctl,
   modules, and a list of what was saved across reboots
 - **System**: host name, time zone, auto-suspend, graphical shell, packages,
-  reboot, the panel PIN
+  reboot, the panel PIN, the package mirror
+- **Notices**: the panel checks the phone in the background and notes a low
+  battery, heat, a phone that stopped answering, failed services and a locked
+  panel
 - **Find the phone**: a sound, and a blinking flash when admin rights are open
 
 ## How it works
 
-`panel.py` runs on your own machine and serves the page. It opens one SSH
-connection to the phone, sends `agent.py` over it and runs it from memory. No
-service is installed on the phone and it opens no new port. Both sides use only
-the Python standard library.
+`phone-panel` runs on your own machine and serves the page. It is one program
+with the page and the phone-side agent inside it. It opens an SSH connection to
+the phone, puts the agent there if it is missing or different, and talks to it
+over that connection. No service is installed on the phone and it opens no new
+port.
 
 The panel does keep a few files on the phone:
 
 | Path | What |
 |---|---|
-| `~/.config/phone-panel/` | the PIN hash, the lock and `set-pin.py` |
+| `~/.cache/phone-panel/` | the agent |
+| `/run/phone-panel/` | the copy run as root, writable by root only, gone after a reboot |
+| `~/.config/phone-panel/` | the PIN hash, the lock and `set-pin` |
 | `/etc/ssh/sshd_config.d/10-phone-panel.conf` | SSH settings changed on the page |
-| `/var/lib/phone-panel/` | what is needed to undo an unconfirmed SSH change |
-| `/etc/systemd/system/phone-panel-ssh-boot.service` | undoes that change at boot if the phone restarted first |
+| `/etc/nftables.d/60_phone_panel.nft` | ports opened on the page |
+| `/etc/systemd/system/phone-panel-app-*` and `/etc/phone-panel/apps/` | your own programs |
+| `/etc/apk/repositories.panel-orig` | the repository list from before a mirror change |
+| `/var/lib/phone-panel/` | what is needed to undo an unconfirmed change |
+| `/etc/systemd/system/phone-panel-*-boot.service` | undoes it at boot if the phone restarted first |
 | `90-phone-panel.conf` files | kernel settings saved across reboots |
 
-The phone side expects what postmarketOS with systemd already has: `python3`,
-`nmcli`, `journalctl`, `apk` and `sudo`.
+The phone side expects what postmarketOS with systemd already has: `sh`,
+`sha256sum`, `head`, `nmcli`, `journalctl`, `nft`, `apk` and `sudo`. It does not
+need Python.
+
+## Build it
+
+With Rust installed, on an x86_64 Linux machine for an aarch64 phone:
+
+```sh
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+./build.sh
+```
+
+The result is `target/x86_64-unknown-linux-musl/release/phone-panel`, a static
+program. No cross compiler is needed. `PHONE_TARGET` and `HOST_TARGET` choose
+other architectures.
+
+The tests need the agent built first:
+
+```sh
+AGENT_BIN=$PWD/target/aarch64-unknown-linux-musl/release/phone-panel-agent cargo test
+```
 
 ## Run it
 
@@ -45,14 +79,14 @@ The phone side expects what postmarketOS with systemd already has: `python3`,
 cp config.example.json config.json      # edit the address and the key path
 ssh-keygen -t ed25519 -f ~/.ssh/phone-panel -N ''
 ssh-copy-id -i ~/.ssh/phone-panel.pub user@172.16.42.1
-python3 panel.py --config config.json
+./target/x86_64-unknown-linux-musl/release/phone-panel --config config.json
 ```
 
 Open <http://127.0.0.1:8622/>. The page says that no PIN is set yet. Set one on
 the phone:
 
 ```sh
-ssh -t user@172.16.42.1 python3 .config/phone-panel/set-pin.py
+ssh -t user@172.16.42.1 .config/phone-panel/set-pin
 ```
 
 ## The PIN and the lock
@@ -60,14 +94,14 @@ ssh -t user@172.16.42.1 python3 .config/phone-panel/set-pin.py
 The page asks for a PIN of exactly 8 characters, of any kind.
 
 Whoever installs the panel for someone else can set a throwaway PIN and leave it
-in a `first-pin` file, mode 600, next to `panel.py`. The panel never serves that
+in a `first-pin` file, mode 600, next to the config file. The panel never serves that
 file and deletes it when the PIN is changed on the page.
 
 - Three wrong entries lock the panel for everyone, including tabs that are
   already signed in. Restarting the panel does not lift the lock.
 - The lock is lifted only on the phone. Sign in over SSH with the password or a
   key, then run `rm ~/.config/phone-panel/locked`.
-- A forgotten PIN is replaced by running `set-pin.py` again, as above. It also
+- A forgotten PIN is replaced by running `set-pin` again, as above. It also
   lifts the lock.
 - A signed-in tab stays signed in for 2 idle hours, 24 hours at most.
 - Anyone who can open the page can lock it by guessing wrong three times.
@@ -83,6 +117,21 @@ file and deletes it when the PIN is changed on the page.
 | `listen`, `port` | where the page is served |
 | `auth` | `pin` (the default), or `none`, which is accepted only on localhost |
 | `names` | host names or addresses under which you open the page |
+| `notify` | background checks: `enabled`, `every` (seconds, 60), `battery_low` (percent, 20), `hot` (°C, 70), `unreachable_after` (missed checks, 3) |
+
+## Notices
+
+Notices appear on the overview page and in the panel's log. Sending them
+elsewhere is not written yet: a destination is added by implementing `Notifier`
+in `server/src/watch.rs`.
+
+The checks keep one SSH connection to the phone open. A phone that is allowed to
+suspend will not do so while it is open; set `notify.enabled` to `false` if that
+matters.
+
+A phone that stops answering cannot be signed in to either, since it keeps the
+PIN. A browser already signed in sees the notice, others see it once the phone
+is back.
 
 ## Opening it from other devices
 
@@ -103,9 +152,14 @@ The screen is dead, so losing the network means pressing buttons or reflashing.
   sessions, the password) and the console always ask for it. Wi-Fi (join,
   forget, off) and the auto-suspend switch need only the PIN, because the phone
   lets its own user do those.
-- A change to the SSH settings is applied and then undone by the phone itself
-  after 90 seconds, or at the next boot, unless you press "Keep". Pressing it
-  first makes the panel sign in over a new connection. Check your own way in before you press it.
+- A change to the SSH settings or an opened port is applied and then undone by
+  the phone itself after 90 seconds, or at the next boot, unless you press
+  "Keep". Pressing it first makes the panel sign in over a new connection.
+  Check your own way in before you press it.
+- Firewall rules written by the panel only let something in. It never writes a
+  rule that blocks, and closes only ports it opened itself.
+- A program added on the page runs as the phone's user unless you choose root.
+  Its command is not written to the panel's log.
 - The panel does not change the SSH port and does not turn key sign-in off. It
   refuses to remove the key it signs in with or to close its own connection.
 - Sign-ins, wrong PINs, admin unlocks and changes are written to the panel's log
@@ -118,28 +172,32 @@ The screen is dead, so losing the network means pressing buttons or reflashing.
 
 ## What is tested
 
-Run against a real phone, over USB and over Wi-Fi, from headless Firefox at
-desktop and phone width and over the API:
+The Rust panel was run against a real phone over Wi-Fi, on postmarketOS v26.06,
+and not yet over USB:
 
-- reading the pages, unlocking and locking, a refused password, confirmation
-  dialogs;
+- unit tests for the parts that need no phone;
 - the PIN: three wrong entries, the right PIN refused while locked, the lock
   surviving a panel restart, lifting it over SSH, changing the PIN;
-- SSH settings: the automatic undo after 90 seconds, keeping, reverting and
-  restoring the defaults;
+- SSH settings: the automatic undo after 90 seconds, keeping, reverting,
+  restoring the defaults, the boot unit that undoes a waiting change;
 - adding and removing a key, disconnecting a session, the console, finding the
   phone, setting the password (to its old value);
-- sysctl and governor changes with saving and replaying the saved files, loading
-  and unloading a module, time zone, backlight, a service restart, a Wi-Fi scan
-  and the package upgrade check.
+- sysctl and governor changes with saving and forgetting, LEDs, loading,
+  unloading and blocking a module, a service restart;
+- a program kept running and one on a timer, running as the phone's user;
+- opening a port and reaching it from another machine, the automatic undo,
+  keeping, reverting, the boot unit, closing;
+- switching the package mirror, a mirror that does not answer, restoring;
+- the low battery and phone-gone notices;
+- the pages in headless Firefox at desktop width, the battery and program
+  pages at phone width too.
 
-Updating the package index failed on the test phone with an I/O error from one
-mirror, the same as `apk update` run by hand, so the button has not been seen to
-succeed.
+Known not to work: with the screen off, the kernel refused a new value for the
+screen backlight.
 
-Not tested: turning password sign-in off (only the refusal without typed
-confirmation), saved settings and SSH settings across a real reboot, a reboot
-during an unconfirmed SSH change, reboot and power off, joining or forgetting a
-Wi-Fi network, turning Wi-Fi off, installing and removing packages, switching
-the graphical shell off, sending a signal to a process. Whether the sound is
-loud enough to find the phone by ear has not been checked.
+Not tested: USB, anything across a real reboot, reboot and power off, a program
+run as root or on a calendar time actually firing, joining or forgetting a Wi-Fi
+network, turning Wi-Fi off, installing and removing packages, switching the
+graphical shell off, turning password sign-in off (only the refusal without
+typed confirmation). The phone has not been run down to the level where it
+powers itself off.

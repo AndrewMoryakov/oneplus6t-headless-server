@@ -13,3 +13,4 @@ panel/config.json
 *.known_hosts
 __pycache__/
 panel/first-pin
+panel/target/

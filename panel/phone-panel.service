@@ -7,7 +7,7 @@ Description=Web panel for the phone
 StartLimitIntervalSec=0
 
 [Service]
-ExecStart=/usr/bin/python3 %h/phone-panel/panel.py --config %h/phone-panel/config.json
+ExecStart=%h/phone-panel/phone-panel --config %h/phone-panel/config.json
 Restart=always
 RestartSec=10
 

@@ -8,5 +8,6 @@
   "listen": "127.0.0.1",
   "port": 8622,
   "auth": "pin",
-  "names": []
+  "names": [],
+  "notify": {"enabled": true, "every": 60, "battery_low": 20, "hot": 70}
 }

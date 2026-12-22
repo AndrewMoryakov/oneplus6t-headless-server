@@ -8,6 +8,10 @@ const store = {
 let lang = store.get('lang') || (navigator.language.startsWith('ru') ? 'ru' : 'en');
 const T = (ru, en) => (lang === 'ru' ? ru : en);
 
+// Power from the cable is what the charger reports, not the state of the USB network.
+const cabled = m => m.chargers.some(c => c.online === 1);
+const when = seconds => new Date(seconds * 1000).toLocaleString(lang, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+
 // -- DOM ----------------------------------------------------------------------
 
 function make(node, attrs, children) {
@@ -170,6 +174,11 @@ function describe(method, p) {
     case 'ssh_key_remove': return T('Удалить ключ ', 'Remove the key ') + p.label;
     case 'ssh_disconnect': return T('Отключить сеанс с ', 'Disconnect the session from ') + p.label;
     case 'set_password': return T('Сменить пароль пользователя телефона', 'Change the phone user’s password');
+    case 'app_save': return T(`Программа «${p.name}» будет запускаться на телефоне сама${p.as_root ? ', с правами root' : ''}`, `The program “${p.name}” will run on the phone by itself${p.as_root ? ', as root' : ''}`);
+    case 'app_remove': return T(`Удалить программу «${p.name}»`, `Remove the program “${p.name}”`);
+    case 'port_open': return T('В файрволе есть чужие временные правила, перезагрузка правил их уберёт', 'The firewall holds rules added by another program; reloading drops them');
+    case 'mirror_set': return T('Брать пакеты с ', 'Take packages from ') + p.base;
+    case 'mirror_restore': return T('Вернуть исходный список репозиториев', 'Restore the original repository list');
     case 'kernel_set':
       if (p.kind === 'module_unload') return T(`Выгрузить модуль ${p.target}`, `Unload the module ${p.target}`);
       if (p.kind === 'module_blacklist') return T(`Запретить модуль ${p.target}`, `Block the module ${p.target}`);
@@ -218,6 +227,24 @@ async function act(method, params, message, after) {
     if (e.message !== 'cancelled') toast(e.message, true);
     return undefined;
   }
+}
+
+// A change that undoes itself unless it is kept.
+async function keepOrRevert(seconds, { title, hint, keep, revert, after }) {
+  let left = seconds, close = null;
+  const count = h('strong');
+  const down = () => { count.textContent = Math.max(0, left); if (left-- <= 0 && close) close('late'); };
+  down();
+  const clock = setInterval(down, 1000);
+  const answer = await dialog(title, [
+    h('p', T('Уже действует. Без подтверждения всё вернётся как было через ', 'In effect. Without a confirmation it is undone in '), count, T(' с.', ' s.')),
+    h('p.muted', hint),
+  ], [{ label: T('Вернуть как было', 'Revert'), value: () => 'revert' }, { label: T('Оставить', 'Keep'), cls: '.primary', value: () => 'keep' }], false, done => { close = done; });
+  clearInterval(clock);
+  if (answer === 'keep') await act(keep, {}, T('Изменение сохранено', 'The change is kept'));
+  else if (answer === 'late') toast(T('Время вышло, всё вернулось как было', 'Time ran out, it is back as before'), true);
+  else await act(revert, {}, T('Вернули как было', 'Reverted'));
+  await after();
 }
 
 // -- charts -------------------------------------------------------------------
@@ -354,9 +381,9 @@ function xray() {
     percent.textContent = (b.capacity ?? '–') + ' %';
     cellSub.textContent = `${deg(b.temp)}, ${(b.voltage || 0).toFixed(2)} ${T('В', 'V')}`;
     info.battery = `${T('Батарея', 'Battery')}: ${b.status}\n${deg(b.temp)}`;
-    const link = m.net.usb0 && m.net.usb0.up;
-    usb.setAttribute('fill', link ? 'color-mix(in oklab, var(--good) 45%, var(--heat0))' : 'var(--heat0)');
-    info.usb = link ? T('Кабель подключён, сеть по USB есть', 'Cable connected, USB network up') : T('Сети по USB нет', 'No USB network');
+    const power = cabled(m);
+    usb.setAttribute('fill', power ? 'color-mix(in oklab, var(--good) 45%, var(--heat0))' : 'var(--heat0)');
+    info.usb = power ? T('Питание по кабелю есть', 'Powered by the cable') : T('Кабеля нет, телефон работает от батареи', 'No cable, running on the battery');
   };
   return root;
 }
@@ -394,7 +421,7 @@ async function tick() {
 // Buttons stay the same elements between polls, so focus and clicks survive.
 function buildHeader() {
   bar = {
-    dot: h('span.dot'), link: h('span'), latency: h('span.muted'), uptime: h('span.muted'), error: h('span.muted.mono'),
+    dot: h('span.dot'), link: h('span'), power: h('span.muted'), latency: h('span.muted'), uptime: h('span.muted'), error: h('span.muted.mono'),
     admin: h('button', {
       onclick: async () => {
         if (live.state && live.state.admin) { await request('/api/lock', {}); tick(); } else unlock();
@@ -402,7 +429,7 @@ function buildHeader() {
     }),
     out: h('button', { onclick: async () => { await post('/api/logout', {}); signin(); } }, T('Выйти', 'Sign out')),
   };
-  fill($('top'), h('span.state', bar.dot, bar.link), bar.latency, bar.uptime, bar.error, h('span.grow'), bar.admin,
+  fill($('top'), h('span.state', bar.dot, bar.link), bar.power, bar.latency, bar.uptime, bar.error, h('span.grow'), bar.admin,
     h('button', { onclick: () => { lang = lang === 'ru' ? 'en' : 'ru'; store.set('lang', lang); bar = null; route(); header(); }, 'aria-label': 'Language' }, lang === 'ru' ? 'EN' : 'RU'),
     h('button', { onclick: theme }, T('Тема', 'Theme')), bar.out);
 }
@@ -414,6 +441,7 @@ function header(problem) {
   bar.link.textContent = ok ? T(`На связи по ${s.target}`, `Connected over ${s.target}`) : problem || T('Телефон не отвечает, переподключаюсь', 'Phone not answering, reconnecting');
   bar.latency.textContent = ok && s.latency != null ? s.latency + T(' мс', ' ms') : '';
   bar.uptime.textContent = m ? T('Работает ', 'Up ') + duration(m.uptime) : '';
+  bar.power.textContent = m && m.battery ? (cabled(m) ? T('От кабеля, ', 'On the cable, ') : T('От батареи, ', 'On battery, ')) + m.battery.capacity + ' %' : '';
   bar.error.textContent = !ok && s && s.error ? s.error.slice(0, 140) : '';
   bar.out.hidden = !(s && s.auth);
   bar.admin.className = s && s.admin ? 'primary' : '';
@@ -450,13 +478,13 @@ function signin() {
     if (kind === 'offline') {
       fill(box, h('h1', T('Вход в панель', 'Sign in')), h('p.muted', T('Телефон не отвечает. Поле для PIN появится, как только он вернётся.', 'The phone is not answering. The PIN field appears as soon as it is back.')));
     } else if (kind === 'unset') {
-      fill(box, h('h1', T('PIN не задан', 'No PIN yet')), h('p', T('Зайди на телефон по SSH и выполни:', 'Sign in to the phone over SSH and run:')), h('pre.mono', 'python3 ~/.config/phone-panel/set-pin.py'));
+      fill(box, h('h1', T('PIN не задан', 'No PIN yet')), h('p', T('Зайди на телефон по SSH и выполни:', 'Sign in to the phone over SSH and run:')), h('pre.mono', '~/.config/phone-panel/set-pin'));
     } else if (kind === 'locked') {
       fill(box, h('h1', T('Панель заблокирована', 'The panel is locked')),
         h('p', T('PIN три раза введён неверно. Блокировка снимается только на самом телефоне: зайди по SSH паролем или ключом и выполни:', 'The PIN was wrong three times. Only the phone itself can lift the lock: sign in over SSH with the password or a key and run:')),
         h('pre.mono', 'rm ~/.config/phone-panel/locked'),
         h('p.muted', T('Забыт PIN? Эта команда задаст новый и снимет блокировку:', 'Forgot the PIN? This sets a new one and lifts the lock:')),
-        h('pre.mono', 'python3 ~/.config/phone-panel/set-pin.py'));
+        h('pre.mono', '~/.config/phone-panel/set-pin'));
     } else {
       const input = h('input', { type: 'password', maxlength: 8, autocomplete: 'current-password', 'aria-label': 'PIN', placeholder: T('PIN, 8 символов', 'PIN, 8 characters') });
       const note = h('p', { role: 'alert' }, s.left < 3 ? T(`Осталось попыток: ${s.left}`, `Tries left: ${s.left}`) : '');
@@ -499,6 +527,19 @@ const loading = () => h('p.muted', T('Читаю с телефона…', 'Readi
 
 const PAGES = {};
 
+const NOTICE = e => {
+  if (lang !== 'ru') return e.text;
+  const over = { unreachable: 'Телефон снова отвечает', battery: 'С зарядом снова порядок', hot: 'Телефон остыл', services: 'Упавших служб больше нет', locked: 'Панель разблокирована' };
+  const raised = {
+    unreachable: () => 'Телефон не отвечает',
+    battery: () => `Заряд ${(/(\d+)%/.exec(e.text) || [])[1]} %, кабеля нет`,
+    hot: () => `Телефон горячий: ${(/(\d+) °C/.exec(e.text) || [])[1]} °C`,
+    services: () => 'Службы с ошибкой: ' + e.text.split(': ')[1],
+    locked: () => 'Панель заблокирована после неверных PIN',
+  };
+  return e.raised ? (raised[e.kind] ? raised[e.kind]() : e.text) : over[e.kind] || e.text;
+};
+
 PAGES.overview = root => {
   const phone = xray();
   const vital = (name, series, options, read) => {
@@ -520,7 +561,19 @@ PAGES.overview = root => {
     vital(T('Сигнал Wi-Fi', 'Wi-Fi signal'), [{ key: 'wifi', name: T('Сигнал', 'Signal'), color: '--s1' }], { max: 100, format: v => Math.round(v) + ' %' },
       m => [m.wifi ? m.wifi.signal : '–', m.wifi ? '%' : '', m.wifi ? m.wifi.ssid : T('не подключён', 'not connected')]),
   ];
-  const alerts = h('ul.alerts');
+  const alerts = h('ul.alerts'), notices = h('div');
+  let told = '';
+  const showNotices = n => {
+    const key = JSON.stringify([n.events, lang]);
+    if (key === told) return;
+    told = key;
+    fill(notices,
+      n.events.length ? h('ul.alerts', n.events.slice(0, 8).map(e => h('li', h('span.dot.' + (e.raised ? 'warn' : 'good')), h('span.muted', when(e.t)), h('span', NOTICE(e))))) : h('p', T('С запуска панели ничего не случилось.', 'Nothing has happened since the panel started.')),
+      h('p.muted', { style: 'margin-top:10px' }, n.enabled
+        ? T(`Панель проверяет телефон раз в ${n.every} с: заряд ниже ${n.battery_low} % без кабеля, нагрев от ${n.hot} °C, пропажа со связи, упавшие службы, блокировка. Уведомления пока пишутся только сюда и в журнал панели.`,
+          `The panel checks every ${n.every} s: below ${n.battery_low} % without the cable, ${n.hot} °C and above, no answer, failed services, lock. Notices go only here and to the panel’s log for now.`)
+        : T('Фоновые проверки выключены в настройках панели.', 'Background checks are off in the panel’s config.')));
+  };
   const find = h('button', { onclick: async () => {
     find.disabled = true;
     toast(T('Подаю сигнал на телефоне…', 'Signalling on the phone…'));
@@ -533,13 +586,17 @@ PAGES.overview = root => {
       h('section.panel.xray', phone,
         h('div.scale', '25 °C', h('i'), '85 °C'),
         h('p.muted', { style: 'font-size:12px;margin-top:6px' }, T('Схема, не в масштабе. Наведите на блок.', 'Schematic, not to scale. Hover a block.'))),
-      h('div.stack', panel(T('Что требует внимания', 'Needs attention'), alerts), panel(null, vitals))));
+      h('div.stack', panel(T('Что требует внимания', 'Needs attention'), alerts), panel(null, vitals), panel(T('Уведомления', 'Notices'), notices))));
   return {
-    update(m) {
+    update(m, state) {
       phone.update(m);
+      const rules = state && state.notify;
+      if (rules) showNotices(rules);
       vitals.forEach(v => v.refresh(m));
       const list = [];
       const add = (level, text) => list.push(h('li', h('span.dot.' + level), h('span', text)));
+      const low = rules ? rules.battery_low : 20;
+      if (m.battery && !cabled(m) && m.battery.capacity <= low) add('bad', T(`Заряд ${m.battery.capacity} %, кабеля нет: поставь на зарядку`, `Battery at ${m.battery.capacity} % and no cable: plug it in`));
       const hot = Math.max(...m.thermal.map(z => z[1]));
       if (hot >= 80) add('bad', T(`Перегрев: ${Math.round(hot)} °C`, `Overheating: ${Math.round(hot)} °C`));
       else if (hot >= 65) add('warn', T(`Телефон горячий: ${Math.round(hot)} °C`, `The phone is hot: ${Math.round(hot)} °C`));
@@ -738,25 +795,14 @@ PAGES.ssh = root => {
     idle_check: [T('Проверять молчащие подключения', 'Probe idle connections'), { 0: T('нет', 'no'), 60: T('раз в минуту', 'every minute'), 300: T('раз в 5 минут', 'every 5 minutes') }],
     forwarding: [T('Проброс портов через телефон', 'Port forwarding through the phone'), { yes: T('разрешён', 'allowed'), no: T('запрещён', 'off') }],
   };
-  const keepOrRevert = async seconds => {
-    let left = seconds, close = null;
-    const count = h('strong');
-    const down = () => { count.textContent = Math.max(0, left); if (left-- <= 0 && close) close('late'); };
-    down();
-    const clock = setInterval(down, 1000);
-    const answer = await dialog(T('Оставить новые настройки SSH?', 'Keep the new SSH settings?'), [
-      h('p', T('Они уже действуют. Без подтверждения прежние вернутся сами через ', 'They are in effect. Without a confirmation the old ones return in '), count, T(' с.', ' s.')),
-      h('p.muted', T('Сначала открой новое SSH-подключение и проверь, что сам можешь войти. Вход панели проверится автоматически.', 'First open a new SSH connection and check that you can still get in. The panel’s own sign-in is checked automatically.')),
-    ], [{ label: T('Вернуть как было', 'Revert'), value: () => 'revert' }, { label: T('Оставить', 'Keep'), cls: '.primary', value: () => 'keep' }], false, done => { close = done; });
-    clearInterval(clock);
-    if (answer === 'keep') await act('ssh_confirm', {}, T('Настройки сохранены', 'Settings kept'));
-    else if (answer === 'late') toast(T('Время вышло, вернулись прежние настройки', 'Time ran out, the old settings are back'), true);
-    else await act('ssh_revert', {}, T('Прежние настройки на месте', 'The old settings are back'));
-    loadSettings();
-  };
+  const askKeep = seconds => keepOrRevert(seconds, {
+    title: T('Оставить новые настройки SSH?', 'Keep the new SSH settings?'),
+    hint: T('Сначала открой новое SSH-подключение и проверь, что сам можешь войти. Вход панели проверится автоматически.', 'First open a new SSH connection and check that you can still get in. The panel’s own sign-in is checked automatically.'),
+    keep: 'ssh_confirm', revert: 'ssh_revert', after: () => loadSettings(),
+  });
   const apply = async params => {
     const r = await act('ssh_apply', params);
-    if (r) keepOrRevert(r.pending); else loadSettings();
+    if (r) askKeep(r.pending); else loadSettings();
   };
   const closed = () => fill(settings, h('p.muted', T('Настройки сервера SSH читаются и меняются с правами администратора.', 'Reading and changing the SSH server settings needs administrator rights.')),
     h('div.row', h('button.primary', { onclick: () => loadSettings() }, T('Показать настройки', 'Show the settings'))));
@@ -777,7 +823,7 @@ PAGES.ssh = root => {
         apply({ settings: changed });
       } }, T('Применить', 'Apply')),
       s.custom && h('button', { onclick: () => apply({ reset: true }) }, T('Вернуть по умолчанию', 'Restore defaults'))));
-    if (s.pending != null) keepOrRevert(s.pending);
+    if (s.pending != null) askKeep(s.pending);
   };
   const loadInfo = async () => {
     const i = await act('ssh_info', {});
@@ -946,7 +992,7 @@ function pinForm() {
 }
 
 PAGES.system = root => {
-  const general = h('div.stack', loading()), list = h('div'), output = h('div'), about = h('div');
+  const general = h('div.stack', loading()), list = h('div'), output = h('div'), about = h('div'), mirrorBox = h('div', loading());
   const load = async () => {
     const s = await act('system', {});
     if (!s) return;
@@ -982,13 +1028,42 @@ PAGES.system = root => {
       h('div.stack',
         panel(T('Основное', 'General'), general),
         panel(T('Питание', 'Power'), h('div.row', h('button', { onclick: () => power('reboot') }, T('Перезагрузить', 'Reboot')), h('button.danger', { onclick: () => power('poweroff') }, T('Выключить', 'Power off')))),
+        panel(T('Зеркало пакетов', 'Package mirror'), mirrorBox),
         panel(T('О телефоне', 'About'), about),
         live.state && live.state.auth && panel(T('PIN панели', 'Panel PIN'), pinForm())),
       panel(T('Пакеты', 'Packages'),
-        h('form.toolbar', { onsubmit: e => { e.preventDefault(); search(); } }, query, h('label.check', available, T('в репозитории', 'in the repository')), h('button.primary', T('Найти', 'Search'))),
+        h('form.toolbar', { onsubmit: e => { e.preventDefault(); search(); } }, query, h('label.check', available, T('в скачанном списке репозитория', 'in the downloaded repository index')), h('button.primary', T('Найти', 'Search'))),
         h('div.toolbar', h('button.small', { onclick: () => long('update', T('Обновляю список пакетов…', 'Updating the package index…')) }, T('Обновить список', 'Update index')),
           h('button.small', { onclick: () => long('upgradable', T('Проверяю, это может занять пару минут…', 'Checking, this can take a couple of minutes…')) }, T('Что можно обновить', 'What can be upgraded'))),
         output, list)));
+  const loadMirrors = async () => {
+    const m = await act('mirrors', {});
+    if (!m) return;
+    const own = h('input', { type: 'text', class: 'grow', placeholder: 'https://…/postmarketos', 'aria-label': T('Свой адрес зеркала', 'Another mirror address') });
+    const tries = [];
+    const row = (name, base) => {
+      const result = h('span.muted', '');
+      const test = async () => {
+        result.textContent = T('качаю…', 'downloading…');
+        const r = await act('mirror_test', { base: base() });
+        result.textContent = !r ? '' : r.ok ? T(`отвечает: ${bytes(r.bytes)} за ${r.seconds} с`, `works: ${bytes(r.bytes)} in ${r.seconds} s`) : T('не отдаёт список пакетов', 'does not deliver the package list');
+        result.className = r && !r.ok ? 'bad-text' : 'muted';
+      };
+      tries.push(test);
+      return h('tr', h('td', name, ' ', base() === m.current && h('span.tag', T('сейчас', 'current'))), h('td', result),
+        h('td.actions', h('button.small', { onclick: test }, T('Проверить', 'Test')),
+          h('button.small', { onclick: () => act('mirror_set', { base: base() }, T('Зеркало переключено, список пакетов обновлён', 'Mirror switched, package index updated'), loadMirrors) }, T('Выбрать', 'Use'))));
+    };
+    const rows = m.known.map(k => row(k.official ? k.name + T(' (официальное)', ' (official)') : k.name, () => k.base));
+    const custom = h('tr', h('td', { colspan: 3 }, h('div.row', own, h('button.small', { onclick: () => act('mirror_set', { base: own.value.trim() }, T('Зеркало переключено', 'Mirror switched'), loadMirrors) }, T('Выбрать этот', 'Use this one')))));
+    fill(mirrorBox,
+      h('p.muted', T('Откуда телефон берёт пакеты postmarketOS. Подписи пакетов проверяются, откуда бы они ни пришли. Если список не обновится, вернётся прежнее зеркало.', 'Where the phone takes postmarketOS packages from. Signatures are checked wherever they come from. If the index does not update, the previous mirror comes back.')),
+      table([T('Зеркало', 'Mirror'), T('Проверка с телефона', 'Test from the phone'), ''], [...rows, custom]),
+      h('div.row', { style: 'margin-top:12px' },
+        h('button.small', { onclick: () => tries.forEach(t => t()) }, T('Проверить все', 'Test all')),
+        m.original && h('button.small', { onclick: () => act('mirror_restore', {}, T('Вернули исходный список', 'Original list restored'), loadMirrors) }, T('Вернуть исходное', 'Restore the original'))));
+  };
+  loadMirrors();
   const i = live.state && live.state.info;
   if (i) fill(about, facts([[T('Модель', 'Model'), i.model], [T('Система', 'System'), i.os], [T('Ядро', 'Kernel'), i.kernel], [T('Архитектура', 'Architecture'), i.arch]]),
     h('p.muted', { style: 'margin-top:14px' }, T('Параметры загрузки (только чтение, меняются перепрошивкой)', 'Boot command line (read only, changes need a reflash)')),
@@ -996,11 +1071,214 @@ PAGES.system = root => {
   load(); search();
 };
 
+// -- battery ------------------------------------------------------------------
+
+// Values over real time. A long silence (the phone was off) stays a gap.
+function timeline(rows, { from, to, max, gap, format, color, name }) {
+  const node = svg('svg', { class: 'timeline', viewBox: '0 0 600 120', preserveAspectRatio: 'none', role: 'img', 'aria-label': name });
+  const x = t => (t - from) / (to - from) * 600;
+  const y = v => 116 - Math.min(v, max) / (max || 1) * 112;
+  [0, .5, 1].forEach(k => node.append(svg('line', { class: 'grid', x1: 0, x2: 600, y1: 116 - 112 * k, y2: 116 - 112 * k })));
+  let run = [];
+  const draw = () => {
+    if (run.length === 1) run.push([run[0][0] + 2, run[0][1]]);
+    if (run.length) node.append(svg('path', { d: 'M' + run.map(p => p[0].toFixed(1) + ',' + p[1].toFixed(1)).join('L'), style: `stroke:var(${color})` }));
+    run = [];
+  };
+  rows.forEach((r, i) => { if (i && gap && r[0] - rows[i - 1][0] > gap) draw(); run.push([x(r[0]), y(r[1])]); });
+  draw();
+  node.addEventListener('pointermove', e => {
+    const box = node.getBoundingClientRect(), t = from + (e.clientX - box.left) / box.width * (to - from);
+    const row = rows.reduce((a, r) => (!a || Math.abs(r[0] - t) < Math.abs(a[0] - t) ? r : a), null);
+    if (row) tip.show(`${when(row[0])}\n${name}: ${format(row[1])}`, e.clientX, e.clientY);
+  });
+  node.addEventListener('pointerleave', tip.hide);
+  return h('div.chart', h('div.axis-y', h('span', format(max)), h('span', format(max / 2)), h('span', format(0))),
+    h('div', node, h('div.axis-x', h('span', when(from)), h('span', when((from + to) / 2)), h('span', T('сейчас', 'now')))));
+}
+
+PAGES.battery = root => {
+  const now = h('div', loading()), charts = h('div', loading()), policy = h('div');
+  let hours = 24, latest = null, history = null, alive = true, asked = 0;
+  const range = h('div.row');
+  const watts = b => Math.abs(b.current * b.voltage);
+  const draw = () => {
+    fill(range, [[6, T('6 часов', '6 hours')], [24, T('Сутки', 'A day')], [72, T('3 дня', '3 days')], [168, T('Неделя', 'A week')]]
+      .map(([n, label]) => h('button.small' + (hours === n ? '.primary' : ''), { onclick: () => { hours = n; load(); } }, label)));
+    if (!history) return;
+    const to = history.now, from = to - history.hours * 3600;
+    const charge = history.charge.slice();
+    if (latest && latest.battery) charge.push([to, latest.battery.capacity, '']);
+    const rate = history.rate;
+    const top = Math.max(1, ...rate.map(r => r[1])) * 1.1;
+    fill(charts,
+      h('h2', T('Заряд', 'Charge')),
+      charge.length > 1 ? timeline(charge, { from, to, max: 100, format: v => Math.round(v) + ' %', color: '--s1', name: T('Заряд', 'Charge') }) : h('p.muted', T('Пока мало записей', 'Too few records yet')),
+      h('h2', { style: 'margin-top:20px' }, T('Расход и зарядка, Вт', 'Power in and out, W')),
+      rate.length > 1 ? timeline(rate, { from, to, max: top, gap: Math.max(900, history.hours * 3600 / 240 * 3), format: v => v.toFixed(2) + T(' Вт', ' W'), color: '--s2', name: T('Мощность', 'Power') }) : h('p.muted', T('Пока мало записей', 'Too few records yet')),
+      h('p.muted', { style: 'margin-top:10px' }, T('Записи ведёт сам телефон (служба upower), панель их только читает.', 'The phone keeps these records itself (upower); the panel only reads them.')));
+    const p = history.policy;
+    fill(policy, facts([
+      p.PercentageLow && [T('«Мало заряда»', '“Low”'), parseFloat(p.PercentageLow) + ' %'],
+      p.PercentageCritical && [T('«Критически мало»', '“Critical”'), parseFloat(p.PercentageCritical) + ' %'],
+      p.PercentageAction && [T('Телефон выключится сам', 'The phone powers off'), parseFloat(p.PercentageAction) + ' %' + (p.CriticalPowerAction ? ` (${p.CriticalPowerAction})` : '')],
+    ]),
+      h('p.muted', { style: 'margin-top:10px' }, T('Включить выключенный телефон можно только кнопкой на нём. Это настройка службы; на практике выключение не проверялось.', 'A phone that is off can only be started with its button. This is the service’s setting; the shutdown itself has not been tried.')),
+      h('p.muted', T('Предела заряда, например 80 %, здесь нет: драйвер зарядки на этом телефоне такой настройки не отдаёт.', 'There is no charge limit, at 80 % for example: the charger driver on this phone offers no such setting.')));
+  };
+  // how long it lasts, judged by the charge lost since the cable was pulled
+  const estimate = b => {
+    if (!history) return null;
+    let first = null;
+    for (const r of history.charge) first = r[2] === 'discharging' ? first || r : null;
+    if (!first) return null;
+    const spent = first[1] - b.capacity, seconds = history.now - first[0];
+    if (spent < 2 || seconds < 1800) return T('посчитаю, когда уйдёт хотя бы 2 % и пройдёт полчаса', 'known after 2 % and half an hour');
+    const hours_ = Math.round(Math.max(0, b.capacity - (parseFloat(history.policy.PercentageAction) || 3)) / spent * seconds / 3600);
+    const span = hours_ >= 24 ? T(`${Math.floor(hours_ / 24)} д ${hours_ % 24} ч`, `${Math.floor(hours_ / 24)}d ${hours_ % 24}h`) : T(`${hours_} ч`, `${hours_}h`);
+    return T('примерно ', 'about ') + span + (spent < 10 ? T(', оценка грубая', ', a rough guess') : '');
+  };
+  const show = () => {
+    const m = latest, b = m && m.battery;
+    if (!b) return;
+    fill(now, facts([
+      [T('Заряд', 'Charge'), b.capacity + ' %'],
+      [T('Питание', 'Power source'), cabled(m) ? T('кабель', 'cable') : T('батарея', 'battery')],
+      [cabled(m) ? T('Мощность в батарею или из неё', 'Power into or out of the battery') : T('Расход сейчас', 'Draw now'), watts(b).toFixed(2) + T(' Вт', ' W')],
+      !cabled(m) && [T('Хватит ещё', 'Time left'), estimate(b) || T('пока не посчитать', 'not known yet')],
+      [T('Температура', 'Temperature'), deg(b.temp)],
+      [T('Состояние по драйверу', 'Driver state'), b.status],
+    ]));
+  };
+  const load = async () => {
+    asked = Date.now();
+    const r = await act('battery_history', { hours });
+    if (!alive || !r) return;
+    history = r;
+    draw(); show();
+  };
+  fill(root, head(T('Батарея', 'Battery'), T('Сколько заряда, как быстро он уходит и что будет, когда кончится.', 'How much charge there is, how fast it goes and what happens when it runs out.')),
+    h('div.stack',
+      h('div.columns', panel(T('Сейчас', 'Now'), now), panel(T('Когда заряд кончается', 'When it runs low'), policy)),
+      panel(null, h('div.toolbar', range), charts)));
+  draw(); load();
+  return {
+    update(m) {
+      latest = m;
+      show();
+      if (Date.now() - asked > 60000) load();
+    },
+    leave() { alive = false; },
+  };
+};
+
+// -- own programs and ports ---------------------------------------------------
+
+PAGES.apps = root => {
+  const list = h('div', loading()), ports = h('div', loading());
+  const name = h('input', { type: 'text', placeholder: T('имя: backup', 'name: backup'), maxlength: 32, 'aria-label': T('Имя программы', 'Program name') });
+  const command = h('textarea', { rows: 3, placeholder: '/home/user/bin/my-server --port 8080', 'aria-label': T('Команда', 'Command') });
+  const kind = h('select', { 'aria-label': T('Когда запускать', 'When to run'), onchange: () => shape() },
+    h('option', { value: 'service' }, T('с включения, и держать запущенной', 'at boot, and keep it running')),
+    h('option', { value: 'every' }, T('раз в несколько минут', 'every few minutes')),
+    h('option', { value: 'calendar' }, T('по расписанию', 'at set times')));
+  const every = h('input', { type: 'text', inputmode: 'numeric', value: '60', 'aria-label': T('Минут между запусками', 'Minutes between runs') });
+  const calendar = h('input', { type: 'text', value: '*-*-* 03:00', 'aria-label': T('Расписание', 'Schedule') });
+  const everyBox = h('span.row', every, T('минут', 'minutes'));
+  const calendarBox = h('span.row', calendar, h('span.muted', T('каждую ночь в 3:00; «Mon *-*-* 09:00» по понедельникам (время телефона)', 'every night at 3:00; “Mon *-*-* 09:00” on Mondays (phone time)')));
+  const shape = () => { everyBox.hidden = kind.value !== 'every'; calendarBox.hidden = kind.value !== 'calendar'; };
+  const asRoot = h('input', { type: 'checkbox' });
+  shape();
+
+  const showLog = async app => {
+    const text = await act('app_log', { name: app });
+    if (text !== undefined) dialog(app, h('pre.mono', { style: 'max-height:60vh;overflow:auto' }, text || T('Пока пусто. Журнал виден с правами админа.', 'Empty so far. The journal needs admin rights.')), [{ label: T('Закрыть', 'Close'), value: () => true }], true);
+  };
+  const edit = r => {
+    name.value = r.name; command.value = r.command; asRoot.checked = r.as_root;
+    kind.value = r.kind === 'service' ? 'service' : r.every ? 'every' : 'calendar';
+    if (r.every) every.value = r.every;
+    if (r.calendar) calendar.value = r.calendar;
+    shape(); name.focus();
+  };
+  const state = r => {
+    const dot = (level, text) => h('span.state', h('span.dot' + level), text);
+    if (r.kind === 'service') {
+      if (r.active === 'active') return dot('.good', T('работает', 'running'));
+      if (r.active === 'activating') return dot('.warn', T(`перезапускается, уже ${r.restarts} раз`, `restarting, ${r.restarts} times so far`));
+      if (r.active === 'failed') return dot('.bad', T(`упала, код ${r.exit}`, `failed, code ${r.exit}`));
+      return dot('', T('остановлена', 'stopped'));
+    }
+    if (r.result && r.result !== 'success') return dot('.bad', T(`последний запуск с ошибкой, код ${r.exit}`, `last run failed, code ${r.exit}`));
+    return r.armed ? dot('.good', T('по расписанию', 'scheduled')) : dot('', T('выключена', 'off'));
+  };
+  const todo = (r, action, label) => h('button.small', { onclick: () => act('app_action', { name: r.name, action }, T('Готово', 'Done'), load) }, label);
+  const loadApps = async () => {
+    const rows = await act('apps', {});
+    if (!rows) return;
+    fill(list, rows.length ? table([T('Программа', 'Program'), T('Когда', 'When'), T('Состояние', 'State'), ''], rows.map(r => h('tr',
+      h('td', h('div', r.name, r.as_root && [' ', h('span.tag', 'root')]), h('div.muted.mono', r.command.slice(0, 80))),
+      h('td.muted', r.kind === 'service' ? T('постоянно', 'always') : r.every ? T(`каждые ${r.every} мин`, `every ${r.every} min`) : r.calendar, r.next && h('div', { style: 'font-size:12px' }, T('следующий: ', 'next: ') + r.next)),
+      h('td', state(r)),
+      h('td.actions',
+        r.kind === 'timer' ? [todo(r, 'run', T('Запустить сейчас', 'Run now')), r.armed ? todo(r, 'stop', T('Выключить', 'Turn off')) : todo(r, 'start', T('Включить', 'Turn on'))]
+          : r.active === 'active' || r.active === 'activating' ? [todo(r, 'restart', T('Перезапуск', 'Restart')), todo(r, 'stop', T('Стоп', 'Stop'))] : todo(r, 'start', T('Запуск', 'Start')),
+        h('button.small', { onclick: () => showLog(r.name) }, T('Журнал', 'Log')),
+        h('button.small', { onclick: () => edit(r) }, T('Изменить', 'Edit')),
+        h('button.small.danger', { onclick: () => act('app_remove', { name: r.name }, T('Программа удалена', 'Program removed'), load) }, T('Удалить', 'Remove'))))))
+      : h('p.muted', T('Пока ни одной. Добавь ниже: панель заведёт для неё службу на телефоне.', 'None yet. Add one below and the panel makes a service for it on the phone.')));
+  };
+
+  const askKeep = seconds => keepOrRevert(seconds, {
+    title: T('Оставить порт открытым?', 'Keep the port open?'),
+    hint: T('Проверь, что до программы можно достучаться. Вход панели по SSH проверится автоматически.', 'Check that the program can be reached. The panel’s own SSH sign-in is checked automatically.'),
+    keep: 'port_confirm', revert: 'port_revert', after: () => loadPorts(),
+  });
+  const port = h('input', { type: 'text', inputmode: 'numeric', placeholder: T('порт', 'port'), maxlength: 5, 'aria-label': T('Порт', 'Port') });
+  const proto = h('select', { 'aria-label': T('Протокол', 'Protocol') }, h('option', 'tcp'), h('option', 'udp'));
+  const from = h('input', { type: 'text', placeholder: T('отовсюду, или 192.0.2.0/24', 'anywhere, or 192.0.2.0/24'), 'aria-label': T('Откуда пускать', 'Allowed from') });
+  const label = h('input', { type: 'text', placeholder: T('зачем', 'what for'), maxlength: 40, 'aria-label': T('Зачем', 'What for') });
+  const loadPorts = async () => {
+    const p = await act('ports', {});
+    if (!p) return;
+    const heard = rule => [...new Set(p.listening.filter(l => l.proto.startsWith(rule.proto) && l.address.endsWith(':' + rule.port)).map(l => l.process || T('есть, имя видно админу', 'yes, admin sees the name')))].join(', ');
+    const where = r => (r.from ? r.from.replace(/"/g, '').replace('ip saddr ', '').replace('iifname ', T('через ', 'via ')) : T('отовсюду', 'anywhere'));
+    fill(ports,
+      !p.active && h('p.bad-text', T('Файрвол выключен: открыты все порты, правила ниже не действуют.', 'The firewall is off: every port is open and the rules below do nothing.')),
+      table([T('Порт', 'Port'), T('Откуда', 'From'), T('Зачем', 'What for'), T('Кто слушает', 'Listening'), ''], p.rules.map(r => h('tr',
+        h('td.mono', r.proto + ' ' + r.port), h('td.muted', where(r)),
+        h('td', r.comment, ' ', r.ours && h('span.tag', T('открыто панелью', 'opened by the panel'))), h('td.muted', heard(r) || '–'),
+        h('td.actions', r.ours && h('button.small.danger', { onclick: () => act('port_close', { proto: r.proto, port: r.port }, T('Порт закрыт', 'Port closed'), loadPorts) }, T('Закрыть', 'Close')))))),
+      h('p.muted', { style: 'margin-top:10px' }, T('По USB-кабелю телефон и так принимает всё. Остальное, чего нет в списке, закрыто.', 'Over the USB cable the phone accepts everything anyway. What is not listed is closed.')));
+    if (p.pending != null) askKeep(p.pending);
+  };
+  const load = () => { loadApps(); loadPorts(); };
+
+  fill(root, head(T('Мои программы', 'My programs'), T('Свои программы, которые телефон запускает сам, и порты, по которым до них можно достучаться. Изменения требуют прав администратора.', 'Your own programs the phone runs by itself, and the ports they can be reached on. Changes need administrator rights.')),
+    h('div.stack',
+      panel(T('Программы', 'Programs'), list,
+        h('form.stack', { style: 'margin-top:16px', onsubmit: e => {
+          e.preventDefault();
+          act('app_save', { name: name.value.trim(), command: command.value, as_root: asRoot.checked, kind: kind.value === 'service' ? 'service' : 'timer', every: kind.value === 'every' ? every.value.trim() : '', calendar: kind.value === 'calendar' ? calendar.value.trim() : '' },
+            T('Программа записана и запущена', 'Saved and started'), () => { name.value = command.value = ''; asRoot.checked = false; return loadApps(); });
+        } },
+          h('div.row', name, kind, everyBox, calendarBox), command,
+          h('div.row', h('label.check', asRoot, T('с правами root', 'as root')), h('button.primary', T('Сохранить и запустить', 'Save and start'))))),
+      panel(T('Открытые порты', 'Open ports'), ports,
+        h('form.row', { style: 'margin-top:14px', onsubmit: e => {
+          e.preventDefault();
+          act('port_open', { port: port.value.trim(), proto: proto.value, from: from.value.trim(), label: label.value.trim() }, null, r => { port.value = label.value = ''; askKeep(r.pending); });
+        } }, port, proto, from, label, h('button', T('Открыть порт', 'Open the port'))))));
+  load();
+};
+
 // -- navigation ---------------------------------------------------------------
 
 const ICONS = {
   overview: 'M4 4h7v7H4zM13 4h7v4h-7zM13 11h7v9h-7zM4 14h7v6H4z',
   hardware: 'M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4',
+  battery: 'M3 8h15v8H3zM21 11v2M6 11v2M9 11v2',
+  apps: 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9',
   network: 'M2 9a15 15 0 0 1 20 0M5 13a10 10 0 0 1 14 0M8.5 16.5a5 5 0 0 1 7 0M12 20h.01',
   ssh: 'M14.5 3.5a6 6 0 1 0 0 12 6 6 0 0 0 0-12zM10.3 13.7L3 21M6 18l2.5 2.5M16.5 8h.01',
   services: 'M4 5h16v5H4zM4 14h16v5H4zM7 7.5h.01M7 16.5h.01',
@@ -1011,7 +1289,7 @@ const ICONS = {
   system: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2',
 };
 const NAMES = () => ({
-  overview: T('Обзор', 'Overview'), hardware: T('Железо', 'Hardware'), network: T('Сеть', 'Network'), ssh: 'SSH', services: T('Службы', 'Services'),
+  overview: T('Обзор', 'Overview'), hardware: T('Железо', 'Hardware'), battery: T('Батарея', 'Battery'), network: T('Сеть', 'Network'), ssh: 'SSH', services: T('Службы', 'Services'), apps: T('Мои программы', 'My programs'),
   processes: T('Процессы', 'Processes'), logs: T('Журнал', 'Logs'), console: T('Консоль', 'Console'), kernel: T('Ядро', 'Kernel'), system: T('Система', 'System'),
 });
 
