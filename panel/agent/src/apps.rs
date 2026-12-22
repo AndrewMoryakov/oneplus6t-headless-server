@@ -349,6 +349,15 @@ fn loads() -> R<()> {
     check(&["nft", "-c", "flush ruleset; include \"/etc/nftables.nft\""], 30).map(|_| ())
 }
 
+/// Unlike other files written as root, the rules are read back by the page
+/// without admin rights.
+fn put_rules(content: Option<&str>) -> R<()> {
+    match content {
+        Some(text) => write_mode(RULES, text.as_bytes(), 0o644),
+        None => put(RULES, None),
+    }
+}
+
 fn reload() -> R<()> {
     if firewall_active()? {
         check(&["systemctl", "reload", "nftables"], 60)?;
@@ -394,14 +403,14 @@ pub fn port_open(params: &Value) -> R {
     }
     rules.push(rule);
     let previous = std::fs::read_to_string(RULES).ok();
-    put(RULES, rules_file(&rules).as_deref())?;
+    put_rules(rules_file(&rules).as_deref())?;
     let applied = (|| -> R<()> {
         loads()?;
         CHANGE.arm(previous.as_deref())?;
         reload()
     })();
     if let Err(e) = applied {
-        put(RULES, previous.as_deref())?;
+        put_rules(previous.as_deref())?;
         CHANGE.abandon();
         return Err(e);
     }
@@ -420,9 +429,9 @@ pub fn port_close(params: &Value) -> R {
         return Err("the panel did not open this port".into());
     }
     let previous = std::fs::read_to_string(RULES).ok();
-    put(RULES, rules_file(&after).as_deref())?;
+    put_rules(rules_file(&after).as_deref())?;
     if let Err(e) = loads().and_then(|_| reload()) {
-        put(RULES, previous.as_deref())?;
+        put_rules(previous.as_deref())?;
         return Err(e);
     }
     done()

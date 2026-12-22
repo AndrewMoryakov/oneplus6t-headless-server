@@ -28,8 +28,8 @@ pub fn remote_command(sum: &str, size: usize, root: bool) -> String {
     let script = format!(
         "d=\"{dir}\"; f=\"$d/pp-agent.{tag}\"; \
          if [ \"$(sha256sum \"$f\" 2>/dev/null | cut -d\" \" -f1)\" = \"{sum}\" ]; then echo HAVE; \
-         else umask 077; mkdir -p \"$d\" || exit 9; rm -f \"$d\"/pp-agent.*; echo NEED; t=\"$d/incoming.$$\"; head -c {size} > \"$t\"; \
-         [ \"$(sha256sum \"$t\" | cut -d\" \" -f1)\" = \"{sum}\" ] || {{ rm -f \"$t\"; exit 9; }}; chmod 700 \"$t\"; mv \"$t\" \"$f\"; fi; \
+         else m=$(umask); umask 077; mkdir -p \"$d\" || exit 9; rm -f \"$d\"/pp-agent.*; echo NEED; t=\"$d/incoming.$$\"; head -c {size} > \"$t\"; \
+         [ \"$(sha256sum \"$t\" | cut -d\" \" -f1)\" = \"{sum}\" ] || {{ rm -f \"$t\"; exit 9; }}; chmod 700 \"$t\"; mv \"$t\" \"$f\"; umask \"$m\"; fi; \
          exec \"$f\"",
         tag = &sum[..12],
     );
@@ -224,6 +224,29 @@ fn greet_line(lines: &Receiver<String>, errors: &Mutex<VecDeque<String>>, second
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agent_starts_with_the_umask_the_session_had() {
+        let home = std::env::temp_dir().join(format!("pp-launch-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let agent = b"#!/bin/sh\numask\n";
+        let sum: String = Sha256::digest(agent).iter().map(|b| format!("{b:02x}")).collect();
+        let command = format!("umask 022; {}", remote_command(&sum, agent.len(), false));
+        // first the agent is uploaded, the second time it is already there
+        for greeting in ["NEED", "HAVE"] {
+            let mut child = Command::new("sh")
+                .args(["-c", &command])
+                .env("HOME", &home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _ = child.stdin.take().unwrap().write_all(agent);
+            let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+            assert_eq!(out, format!("{greeting}\n0022\n"));
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn the_remote_script_is_one_quoted_argument() {

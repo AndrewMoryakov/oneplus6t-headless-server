@@ -188,6 +188,8 @@ and not yet over USB:
 - opening a port and reaching it from another machine, the automatic undo,
   keeping, reverting, the boot unit, closing;
 - switching the package mirror, a mirror that does not answer, restoring;
+- that your programs, opened ports and the repository list stay readable
+  without admin rights, right after the agent is uploaded anew;
 - the low battery and phone-gone notices;
 - the pages in headless Firefox at desktop width, the battery and program
   pages at phone width too.

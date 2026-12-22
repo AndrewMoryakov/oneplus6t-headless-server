@@ -3,7 +3,7 @@ use regex_lite::Regex;
 use serde_json::Value;
 use std::ffi::{CStr, CString};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, LazyLock};
@@ -235,6 +235,8 @@ pub fn write_mode(path: &str, content: &[u8], mode: u32) -> R<()> {
         .mode(mode)
         .open(&fresh)
         .map_err(fail)?;
+    // open() cuts the mode by the umask, so set it again
+    file.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(fail)?;
     file.write_all(content).map_err(fail)?;
     file.sync_all().map_err(fail)?;
     std::fs::rename(&fresh, path).map_err(fail)
@@ -286,4 +288,21 @@ pub fn random<const N: usize>() -> R<[u8; N]> {
     let mut bytes = [0u8; N];
     getrandom::getrandom(&mut bytes).map_err(|e| e.to_string())?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_gets_the_asked_mode_whatever_the_umask() {
+        let path = std::env::temp_dir().join(format!("pp-mode-{}", std::process::id()));
+        let old = unsafe { libc::umask(0o077) };
+        let written = write_mode(path.to_str().unwrap(), b"x", 0o644);
+        unsafe { libc::umask(old) };
+        written.unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mode, 0o644);
+    }
 }
