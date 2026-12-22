@@ -8,3 +8,8 @@ id_*
 *.env
 mnt/
 *.sha256
+panel/config.json
+*.key
+*.known_hosts
+__pycache__/
+panel/first-pin

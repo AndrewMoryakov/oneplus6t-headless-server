@@ -1,0 +1,12 @@
+{
+  "targets": [
+    {"name": "USB", "host": "user@172.16.42.1"},
+    {"name": "Wi-Fi", "host": "user@oneplus-fajita.local"}
+  ],
+  "identity": "~/.ssh/phone-panel",
+  "known_hosts": "~/.ssh/phone-panel.known_hosts",
+  "listen": "127.0.0.1",
+  "port": 8622,
+  "auth": "pin",
+  "names": []
+}

@@ -1,0 +1,15 @@
+# systemd user unit. Copy to ~/.config/systemd/user/, then
+#   systemctl --user enable --now phone-panel
+# Lingering (loginctl enable-linger) makes it start without a login.
+[Unit]
+Description=Web panel for the phone
+# The listen address may not exist yet at boot, so keep trying.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 %h/phone-panel/panel.py --config %h/phone-panel/config.json
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

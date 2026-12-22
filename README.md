@@ -16,6 +16,11 @@ What you get on top of the stock `sxmo-de-sway` image:
   services are masked too, I have not checked what that does to the sensors
 - Wi-Fi still works, the three services it needs are left on
 
+## Web panel
+
+[`panel/`](panel/) is a web page for watching and configuring the phone from
+another device over SSH.
+
 ## Prepare the image
 
 You need a Linux machine with `simg2img`, `img2simg`, `fastboot` and root.

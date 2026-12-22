@@ -1,0 +1,1049 @@
+'use strict';
+// Every string from the phone goes in as a text node, never as HTML.
+
+const store = {
+  get: k => localStorage.getItem('panel.' + k),
+  set: (k, v) => localStorage.setItem('panel.' + k, v),
+};
+let lang = store.get('lang') || (navigator.language.startsWith('ru') ? 'ru' : 'en');
+const T = (ru, en) => (lang === 'ru' ? ru : en);
+
+// -- DOM ----------------------------------------------------------------------
+
+function make(node, attrs, children) {
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+    else if (v === true) node.setAttribute(k, '');
+    else if (v !== false && v != null) node.setAttribute(k, v);
+  }
+  for (const c of children.flat(3)) {
+    if (c != null && c !== false) node.append(c.nodeType ? c : document.createTextNode(c));
+  }
+  return node;
+}
+function h(tag, attrs, ...children) {
+  if (attrs && (attrs.nodeType || typeof attrs !== 'object' || Array.isArray(attrs))) {
+    children.unshift(attrs); attrs = null;
+  }
+  const [name, ...classes] = tag.split('.');
+  const node = document.createElement(name || 'div');
+  if (classes.length) node.className = classes.join(' ');
+  return make(node, attrs, children);
+}
+const svg = (tag, attrs, ...children) =>
+  make(document.createElementNS('http://www.w3.org/2000/svg', tag), attrs, children);
+const fill = (node, ...children) => { node.replaceChildren(); make(node, null, children); return node; };
+const $ = id => document.getElementById(id);
+
+const bytes = n => {
+  const units = lang === 'ru' ? ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'] : ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1024 && i < 4) { n /= 1024; i++; }
+  return (n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)) + ' ' + units[i];
+};
+const duration = s => {
+  const d = Math.floor(s / 86400), hh = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return (d ? d + T(' д ', 'd ') : '') + (d || hh ? hh + T(' ч ', 'h ') : '') + m + T(' мин', 'm');
+};
+const ghz = khz => (khz / 1e6).toFixed(2) + T(' ГГц', ' GHz');
+
+const tip = {
+  show(text, x, y) {
+    const el = $('tip');
+    el.textContent = text; el.hidden = false;
+    el.style.left = Math.min(x + 14, innerWidth - el.offsetWidth - 8) + 'px';
+    el.style.top = Math.min(y + 14, innerHeight - el.offsetHeight - 8) + 'px';
+  },
+  hide() { $('tip').hidden = true; },
+};
+const hover = (node, text) => {
+  node.addEventListener('pointermove', e => tip.show(text(), e.clientX, e.clientY));
+  node.addEventListener('pointerleave', tip.hide);
+  return node;
+};
+
+function toast(text, bad) {
+  const node = h('div.toast' + (bad ? '.bad' : ''), text);
+  $('toasts').append(node);
+  setTimeout(() => node.remove(), bad ? 9000 : 4000);
+}
+
+function dialog(title, body, buttons, wide, opened) {
+  return new Promise(resolve => {
+    const box = h('dialog' + (wide ? '.wide' : ''));
+    const done = value => { box.close(); box.remove(); resolve(value); };
+    const form = h('form', { method: 'dialog', onsubmit: e => { e.preventDefault(); done(buttons.at(-1).value()); } },
+      h('h2', title), body,
+      h('div.buttons', buttons.map(b => h('button' + (b.cls || ''), {
+        type: b === buttons.at(-1) ? 'submit' : 'button',
+        onclick: b === buttons.at(-1) ? null : () => done(b.value()),
+      }, b.label))));
+    box.append(form);
+    box.addEventListener('cancel', e => { e.preventDefault(); done(null); });
+    document.body.append(box);
+    box.showModal();
+    if (opened) opened(done);
+  });
+}
+const ask = (title, body, okLabel) => dialog(title, body, [
+  { label: T('Отмена', 'Cancel'), value: () => false },
+  { label: okLabel, cls: '.primary', value: () => true },
+]);
+const askText = (title, text, type, okLabel) => {
+  const input = h('input', { type, autocomplete: 'off', 'aria-label': title });
+  setTimeout(() => input.focus(), 30);
+  return dialog(title, [typeof text === 'string' ? h('p', text) : text, input], [
+    { label: T('Отмена', 'Cancel'), value: () => null },
+    { label: okLabel, cls: '.primary', value: () => input.value },
+  ]);
+};
+
+// -- server -------------------------------------------------------------------
+
+class Unauthorised extends Error {}
+// Proof of a PIN entry; it goes away with the tab.
+const session = {
+  get: () => sessionStorage.getItem('panel.session') || '',
+  set: v => sessionStorage.setItem('panel.session', v),
+  clear: () => sessionStorage.removeItem('panel.session'),
+};
+localStorage.removeItem('panel.key');
+const post = async (path, body) => {
+  const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Panel-Session': session.get() }, body: JSON.stringify(body) });
+  return { status: res.status, data: await res.json() };
+};
+async function request(path, body) {
+  const headers = { 'X-Panel-Session': session.get() };
+  if (body) headers['Content-Type'] = 'application/json';
+  const res = await fetch(path, { method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body) });
+  if (res.status === 401) { if (!locked) signin(); throw new Unauthorised(); }
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+async function unlock() {
+  const password = await askText(T('Права администратора', 'Administrator rights'),
+    T('Введите пароль sudo на телефоне. Он не сохраняется; права закроются сами через 10 минут без действий.',
+      'Enter the phone’s sudo password. It is not stored; rights close after 10 idle minutes.'),
+    'password', T('Открыть', 'Unlock'));
+  if (!password) return false;
+  try {
+    await request('/api/unlock', { password });
+    toast(T('Права администратора открыты', 'Administrator rights unlocked'));
+    tick();
+    return true;
+  } catch (e) {
+    toast(e.message.includes('password') ? T('Телефон не принял пароль', 'The phone did not accept the password') : e.message, true);
+    return false;
+  }
+}
+
+const WHY = {
+  access: () => T('Это может отрезать доступ к телефону. Экрана у него нет: если связь пропадёт, поможет только перезагрузка кнопкой или перепрошивка.',
+    'This can cut off access to the phone. It has no screen: if the link drops, only a button reboot or a reflash helps.'),
+  network: () => T('Сеть изменится. Если панель ходит на телефон по Wi-Fi, она его потеряет, и вернуть связь отсюда не получится: только по SSH через USB-кабель.',
+    'The network will change. If the panel reaches the phone over Wi-Fi it will lose it and cannot undo this: only SSH over the USB cable can.'),
+  careful: () => T('Изменение с заметными последствиями.', 'A change with noticeable consequences.'),
+  power: () => T('Выключенный телефон включается только кнопкой на нём самом.',
+    'A powered-off phone can only be started with its own button.'),
+};
+
+// What exactly is about to happen, shown in every confirmation.
+function describe(method, p) {
+  const verbs = {
+    start: T('Запустить', 'Start'), stop: T('Остановить', 'Stop'), restart: T('Перезапустить', 'Restart'), enable: T('Включить в автозапуск', 'Enable at boot'),
+    disable: T('Убрать из автозапуска', 'Disable at boot'), mask: T('Заблокировать', 'Mask'), unmask: T('Разблокировать', 'Unmask'),
+  };
+  switch (method) {
+    case 'service_action': return `${verbs[p.action]}: ${p.unit}`;
+    case 'power_action': return p.action === 'reboot' ? T('Перезагрузить телефон', 'Reboot the phone') : T('Выключить телефон', 'Power off the phone');
+    case 'wifi_connect': return T(`Подключиться к сети «${p.ssid}»`, `Join the network “${p.ssid}”`);
+    case 'wifi_forget': return T(`Забыть сеть «${p.name}»`, `Forget the network “${p.name}”`);
+    case 'wifi_radio': return T('Выключить Wi-Fi', 'Turn Wi-Fi off');
+    case 'package_action': return T(`Удалить пакет ${p.name}`, `Remove the package ${p.name}`);
+    case 'process_signal': return T(`Послать ${p.signal} процессу ${p.pid}`, `Send ${p.signal} to process ${p.pid}`);
+    case 'set_autosuspend': return T('Снова разрешить засыпание', 'Allow auto-suspend again');
+    case 'set_graphics': return T('Выключить графическую оболочку', 'Switch off the graphical shell');
+    case 'ssh_apply': return p.settings && p.settings.password_login === 'no' ? T('Запретить вход по паролю', 'Turn password sign-in off') : T('Изменить настройки SSH', 'Change the SSH settings');
+    case 'ssh_key_add': return T('Дать вход по ключу ', 'Allow sign-in with the key ') + (p.key.split(/\s+/).slice(2).join(' ') || p.key.slice(0, 40));
+    case 'ssh_key_remove': return T('Удалить ключ ', 'Remove the key ') + p.label;
+    case 'ssh_disconnect': return T('Отключить сеанс с ', 'Disconnect the session from ') + p.label;
+    case 'set_password': return T('Сменить пароль пользователя телефона', 'Change the phone user’s password');
+    case 'kernel_set':
+      if (p.kind === 'module_unload') return T(`Выгрузить модуль ${p.target}`, `Unload the module ${p.target}`);
+      if (p.kind === 'module_blacklist') return T(`Запретить модуль ${p.target}`, `Block the module ${p.target}`);
+      return `${p.target} = ${p.value}`;
+    default: return method;
+  }
+}
+
+// Calls the phone, asking for rights or confirmation when the phone wants them.
+async function call(method, params = {}) {
+  for (;;) {
+    try {
+      return (await request('/api/call', { method, params })).result;
+    } catch (e) {
+      const wanted = /^confirm:([\s\S]*):(\w+)$/.exec(e.message);
+      if (e.message === 'needs-root') {
+        if (await unlock()) continue;
+        throw new Error('cancelled');
+      }
+      if (wanted) {
+        const [, name, why] = wanted;
+        const what = h('p', h('strong', describe(method, params)));
+        if (why === 'access') {
+          const typed = await askText(T('Опасное действие', 'Risky action'),
+            [what, h('p', WHY.access() + ' ' + T(`Чтобы продолжить, введите: ${name}`, `To continue, type: ${name}`))], 'text', T('Продолжить', 'Continue'));
+          if (typed !== name) throw new Error('cancelled');
+        } else if (!await ask(T('Подтвердите', 'Please confirm'), [what, h('p', WHY[why]())], T('Продолжить', 'Continue'))) {
+          throw new Error('cancelled');
+        }
+        params = { ...params, confirm: name };
+        continue;
+      }
+      throw e;
+    }
+  }
+}
+
+// Run an action, report the outcome, then refresh the view.
+async function act(method, params, message, after) {
+  try {
+    const result = await call(method, params);
+    if (message) toast(message);
+    if (after) await after(result);
+    return result;
+  } catch (e) {
+    if (e.message !== 'cancelled') toast(e.message, true);
+    return undefined;
+  }
+}
+
+// -- charts -------------------------------------------------------------------
+
+// One or two series on a shared scale, with a crosshair readout.
+function spark(series, { max, min = 0, format }) {
+  const node = svg('svg', { class: 'spark', viewBox: '0 0 300 56', preserveAspectRatio: 'none', role: 'img' });
+  const draw = () => {
+    const rows = live.history.slice(-150);
+    const values = series.map(s => rows.map(r => r[s.key]));
+    const top = max || Math.max(1e-9, ...values.flat().filter(v => v != null)) * 1.15;
+    const span = Math.max(30, rows.length);
+    const x = i => (i + span - rows.length) * 300 / (span - 1);
+    const y = v => 54 - (Math.max(min, v) - min) / (top - min || 1) * 50;
+    fill(node, svg('line', { class: 'grid', x1: 0, x2: 300, y1: 54, y2: 54 }));
+    series.forEach((s, j) => {
+      const points = values[j].map((v, i) => `${x(i).toFixed(1)},${y(v ?? min).toFixed(1)}`);
+      if (points.length < 2) return;
+      if (series.length === 1) node.append(svg('path', { class: 'wash', d: `M${points.join('L')}L300,54L${x(0)},54Z`, style: `fill:var(${s.color})` }));
+      node.append(svg('path', { d: 'M' + points.join('L'), style: `stroke:var(${s.color})` }));
+    });
+    node.setAttribute('aria-label', series.map((s, j) => `${s.name}: ${format(values[j].at(-1) ?? 0)}`).join(', '));
+  };
+  node.addEventListener('pointermove', e => {
+    const rows = live.history.slice(-150), box = node.getBoundingClientRect();
+    const span = Math.max(30, rows.length);
+    const i = Math.round((e.clientX - box.left) / box.width * (span - 1)) - (span - rows.length);
+    const row = rows[i];
+    if (!row) return tip.hide();
+    draw();
+    const px = (i + span - rows.length) * 300 / (span - 1);
+    node.append(svg('line', { class: 'cross', x1: px, x2: px, y1: 0, y2: 54 }));
+    const ago = Math.round(rows.at(-1).t - row.t);
+    tip.show(series.map(s => `${s.name}: ${format(row[s.key] ?? 0)}`).join('\n') + '\n' + T(`${ago} с назад`, `${ago}s ago`), e.clientX, e.clientY);
+  });
+  node.addEventListener('pointerleave', () => { tip.hide(); draw(); });
+  node.draw = draw;
+  return node;
+}
+
+// Temperature to a step on the single-hue heat ramp.
+function heat(t) {
+  if (t == null) return 'var(--heat0)';
+  const stops = [[25, 0], [42, 1], [62, 2], [85, 3]];
+  if (t <= stops[0][0]) return 'var(--heat0)';
+  for (let i = 1; i < stops.length; i++) {
+    if (t <= stops[i][0]) {
+      const share = Math.round((t - stops[i - 1][0]) / (stops[i][0] - stops[i - 1][0]) * 100);
+      return `color-mix(in oklab, var(--heat${stops[i][1]}) ${share}%, var(--heat${stops[i - 1][1]}))`;
+    }
+  }
+  return 'var(--heat3)';
+}
+
+const zone = (m, pattern) => {
+  const found = m.thermal.filter(([name]) => pattern.test(name)).map(z => z[1]);
+  return found.length ? Math.max(...found) : null;
+};
+const deg = t => (t == null ? '–' : Math.round(t) + ' °C');
+
+// The signature view: a schematic of the phone's insides, lit by live readings.
+function xray() {
+  const root = svg('svg', { viewBox: '0 0 280 580', role: 'img', 'aria-label': T('Схема телефона с температурами', 'Phone schematic with temperatures') });
+  const info = {};
+  const part = (key, x, y, w, ht, r = 8) => {
+    const rect = svg('rect', { class: 'part', x, y, width: w, height: ht, rx: r, fill: 'var(--heat0)' });
+    hover(rect, () => info[key] || '');
+    root.append(rect);
+    return rect;
+  };
+  const label = (x, y, text, cls, anchor = 'middle') => {
+    const node = svg('text', { x, y, class: (cls || '') + ' halo', 'text-anchor': anchor }, text);
+    root.append(node);
+    return node;
+  };
+  root.append(svg('rect', { class: 'shell', x: 8, y: 6, width: 264, height: 568, rx: 38 }));
+  root.append(svg('rect', { class: 'shell', x: 278 - 6, y: 150, width: 5, height: 56, rx: 2 }));
+  root.append(svg('rect', { class: 'shell', x: 3, y: 130, width: 5, height: 80, rx: 2 }));
+
+  const camera = part('camera', 116, 26, 48, 74, 24);
+  root.append(svg('circle', { class: 'shell', cx: 140, cy: 46, r: 12 }), svg('circle', { class: 'shell', cx: 140, cy: 76, r: 12 }));
+  const flash = svg('circle', { class: 'part', cx: 190, cy: 44, r: 9, fill: 'var(--heat0)' });
+  hover(flash, () => T('Вспышка: управление в разделе «Железо»', 'Flash: controlled on the Hardware page'));
+  root.append(flash);
+  const radio = part('radio', 28, 40, 72, 60);
+  label(64, 66, 'Wi-Fi'); const radioSub = label(64, 82, '', 'sub');
+
+  label(28, 122, 'Snapdragon 845', 'sub', 'start');
+  const soc = part('soc', 24, 130, 154, 138, 10);
+  const cores = [], fills = [];
+  for (let i = 0; i < 8; i++) {
+    const big = i >= 4, x = 34 + (i % 4) * 35, y = big ? 142 : 184, size = big ? 30 : 27;
+    cores.push(part('cpu' + i, x, y, size, big ? 34 : 29, 5));
+    const bar = svg('rect', { x: x + 3, width: size - 6, y: y, height: 0, rx: 2, fill: 'var(--s1)', 'pointer-events': 'none' });
+    fills.push({ bar, bottom: y + (big ? 31 : 26), room: big ? 28 : 23 });
+    root.append(bar);
+  }
+  const gpu = part('gpu', 34, 222, 66, 36); label(67, 244, 'GPU');
+  const dsp = part('dsp', 106, 222, 62, 36); label(137, 244, 'DSP');
+  const ram = part('ram', 188, 130, 68, 66); label(222, 160, T('ОЗУ', 'RAM')); const ramSub = label(222, 176, '', 'sub');
+  const disk = part('disk', 188, 202, 68, 66); label(222, 232, T('Диск', 'Disk')); const diskSub = label(222, 248, '', 'sub');
+
+  const cell = part('battery', 30, 284, 220, 240, 14);
+  const level = svg('rect', { x: 36, width: 208, y: 290, height: 228, rx: 10, fill: 'var(--s3)', opacity: .22, 'pointer-events': 'none' });
+  root.append(level);
+  const percent = label(140, 396, '', ''); percent.setAttribute('style', 'font-size:40px;font-weight:650');
+  label(140, 420, T('Батарея', 'Battery'), 'sub'); const cellSub = label(140, 436, '', 'sub');
+  const usb = part('usb', 108, 540, 64, 20, 10); label(140, 554, 'USB', 'sub');
+
+  root.update = m => {
+    cores.forEach((c, i) => {
+      const t = zone(m, new RegExp(`^cpu${i}-`)), used = m.cpu[i + 1] || 0;
+      c.setAttribute('fill', heat(t));
+      const f = fills[i], size = f.room * used / 100;
+      f.bar.setAttribute('height', size); f.bar.setAttribute('y', f.bottom - size);
+      info['cpu' + i] = `${T('Ядро', 'Core')} ${i} (${i < 4 ? T('энергоэффективное', 'efficiency') : T('производительное', 'performance')})\n${T('Загрузка', 'Load')}: ${Math.round(used)} %\n${ghz(m.freq[i])}\n${deg(t)}`;
+    });
+    const set = (node, key, t, text) => { node.setAttribute('fill', heat(t)); info[key] = text + '\n' + deg(t); };
+    set(soc, 'soc', zone(m, /^cluster/), T('Процессор', 'Processor'));
+    set(gpu, 'gpu', zone(m, /^gpu/), `GPU ${Math.round(m.gpu.freq / 1e6)} MHz`);
+    set(dsp, 'dsp', zone(m, /^q6/), T('Сигнальные процессоры', 'Signal processors') + '\n' + m.remoteproc.map(r => r[0] + ': ' + r[1]).join('\n'));
+    set(camera, 'camera', zone(m, /^camera/), T('Камера (не используется)', 'Camera (unused)'));
+    set(radio, 'radio', zone(m, /^wlan|^modem/), m.wifi ? `${m.wifi.ssid}\n${T('сигнал', 'signal')} ${m.wifi.signal}/100` : T('Wi-Fi не подключён', 'Wi-Fi not connected'));
+    radioSub.textContent = m.wifi ? m.wifi.signal + ' %' : T('нет', 'off');
+    const used = 1 - m.mem.available / m.mem.total;
+    set(ram, 'ram', zone(m, /^mem/), `${T('Память', 'Memory')}: ${bytes(m.mem.total - m.mem.available)} / ${bytes(m.mem.total)}`);
+    ramSub.textContent = Math.round(used * 100) + ' %';
+    info.disk = `${T('Занято', 'Used')}: ${bytes(m.disk.used)} / ${bytes(m.disk.total)}`;
+    diskSub.textContent = Math.round(m.disk.used / m.disk.total * 100) + ' %';
+    const b = m.battery || {};
+    cell.setAttribute('fill', heat(b.temp));
+    level.setAttribute('height', 228 * (b.capacity || 0) / 100);
+    level.setAttribute('y', 518 - 228 * (b.capacity || 0) / 100);
+    percent.textContent = (b.capacity ?? '–') + ' %';
+    cellSub.textContent = `${deg(b.temp)}, ${(b.voltage || 0).toFixed(2)} ${T('В', 'V')}`;
+    info.battery = `${T('Батарея', 'Battery')}: ${b.status}\n${deg(b.temp)}`;
+    const link = m.net.usb0 && m.net.usb0.up;
+    usb.setAttribute('fill', link ? 'color-mix(in oklab, var(--good) 45%, var(--heat0))' : 'var(--heat0)');
+    info.usb = link ? T('Кабель подключён, сеть по USB есть', 'Cable connected, USB network up') : T('Сети по USB нет', 'No USB network');
+  };
+  return root;
+}
+
+// -- live state ---------------------------------------------------------------
+
+const live = { history: [], seq: 0, state: null };
+let page = null, timer = null, polling = false, locked = false, bar = null;
+
+async function tick() {
+  if (polling || locked) return;
+  polling = true;
+  clearTimeout(timer);
+  try {
+    const state = await request('/api/state?since=' + live.seq);
+    if (state.sequence < live.seq) { live.history = []; }
+    live.history.push(...state.history);
+    live.history.splice(0, Math.max(0, live.history.length - 300));
+    live.seq = state.sequence;
+    const named = live.state && live.state.info;
+    live.state = state;
+    if (!named && state.info && page) nav();
+    header();
+    if (page && page.update && state.metrics) page.update(state.metrics, state);
+  } catch (e) {
+    if (e instanceof Unauthorised) return;
+    live.state = null;
+    header(T('Панель на этом компьютере не отвечает', 'The panel on this computer is not answering'));
+  } finally {
+    polling = false;
+  }
+  timer = setTimeout(tick, document.hidden ? 8000 : 2000);
+}
+
+// Buttons stay the same elements between polls, so focus and clicks survive.
+function buildHeader() {
+  bar = {
+    dot: h('span.dot'), link: h('span'), latency: h('span.muted'), uptime: h('span.muted'), error: h('span.muted.mono'),
+    admin: h('button', {
+      onclick: async () => {
+        if (live.state && live.state.admin) { await request('/api/lock', {}); tick(); } else unlock();
+      },
+    }),
+    out: h('button', { onclick: async () => { await post('/api/logout', {}); signin(); } }, T('Выйти', 'Sign out')),
+  };
+  fill($('top'), h('span.state', bar.dot, bar.link), bar.latency, bar.uptime, bar.error, h('span.grow'), bar.admin,
+    h('button', { onclick: () => { lang = lang === 'ru' ? 'en' : 'ru'; store.set('lang', lang); bar = null; route(); header(); }, 'aria-label': 'Language' }, lang === 'ru' ? 'EN' : 'RU'),
+    h('button', { onclick: theme }, T('Тема', 'Theme')), bar.out);
+}
+
+function header(problem) {
+  if (!bar) buildHeader();
+  const s = live.state, m = s && s.metrics, ok = s && s.connected;
+  bar.dot.className = 'dot ' + (ok ? 'good' : 'bad');
+  bar.link.textContent = ok ? T(`На связи по ${s.target}`, `Connected over ${s.target}`) : problem || T('Телефон не отвечает, переподключаюсь', 'Phone not answering, reconnecting');
+  bar.latency.textContent = ok && s.latency != null ? s.latency + T(' мс', ' ms') : '';
+  bar.uptime.textContent = m ? T('Работает ', 'Up ') + duration(m.uptime) : '';
+  bar.error.textContent = !ok && s && s.error ? s.error.slice(0, 140) : '';
+  bar.out.hidden = !(s && s.auth);
+  bar.admin.className = s && s.admin ? 'primary' : '';
+  bar.admin.textContent = s && s.admin ? T(`Админ ${Math.ceil(s.admin / 60)} мин, закрыть`, `Admin ${Math.ceil(s.admin / 60)} min, lock`) : T('Открыть права админа', 'Unlock admin');
+}
+
+function theme() {
+  const dark = document.documentElement.dataset.theme
+    ? document.documentElement.dataset.theme === 'dark'
+    : matchMedia('(prefers-color-scheme: dark)').matches;
+  document.documentElement.dataset.theme = dark ? 'light' : 'dark';
+  store.set('theme', document.documentElement.dataset.theme);
+}
+
+let watcher = null;
+
+function signin() {
+  locked = true;
+  clearTimeout(timer);
+  clearInterval(watcher);
+  if (page && page.leave) page.leave();
+  page = null; bar = null;
+  session.clear();
+  document.querySelectorAll('dialog').forEach(d => d.remove());
+  fill($('top')); fill($('nav'));
+  const box = h('div.panel.signin');
+  fill($('page'), box);
+  let shown = '';
+  // Rebuilt only when the situation changes, so typing is never interrupted.
+  const show = s => {
+    const kind = !s.connected ? 'offline' : !s.configured ? 'unset' : s.locked ? 'locked' : 'pin';
+    if (kind === shown) return;
+    shown = kind;
+    if (kind === 'offline') {
+      fill(box, h('h1', T('Вход в панель', 'Sign in')), h('p.muted', T('Телефон не отвечает. Поле для PIN появится, как только он вернётся.', 'The phone is not answering. The PIN field appears as soon as it is back.')));
+    } else if (kind === 'unset') {
+      fill(box, h('h1', T('PIN не задан', 'No PIN yet')), h('p', T('Зайди на телефон по SSH и выполни:', 'Sign in to the phone over SSH and run:')), h('pre.mono', 'python3 ~/.config/phone-panel/set-pin.py'));
+    } else if (kind === 'locked') {
+      fill(box, h('h1', T('Панель заблокирована', 'The panel is locked')),
+        h('p', T('PIN три раза введён неверно. Блокировка снимается только на самом телефоне: зайди по SSH паролем или ключом и выполни:', 'The PIN was wrong three times. Only the phone itself can lift the lock: sign in over SSH with the password or a key and run:')),
+        h('pre.mono', 'rm ~/.config/phone-panel/locked'),
+        h('p.muted', T('Забыт PIN? Эта команда задаст новый и снимет блокировку:', 'Forgot the PIN? This sets a new one and lifts the lock:')),
+        h('pre.mono', 'python3 ~/.config/phone-panel/set-pin.py'));
+    } else {
+      const input = h('input', { type: 'password', maxlength: 8, autocomplete: 'current-password', 'aria-label': 'PIN', placeholder: T('PIN, 8 символов', 'PIN, 8 characters') });
+      const note = h('p', { role: 'alert' }, s.left < 3 ? T(`Осталось попыток: ${s.left}`, `Tries left: ${s.left}`) : '');
+      const enter = h('button.primary', T('Войти', 'Sign in'));
+      fill(box, h('form', { onsubmit: async e => {
+        e.preventDefault();
+        if (input.value.length !== 8) { note.textContent = T('PIN состоит из 8 символов', 'The PIN is 8 characters'); return; }
+        enter.disabled = true;
+        const { status, data } = await post('/api/login', { pin: input.value });
+        enter.disabled = false;
+        input.value = '';
+        if (status === 200) {
+          session.set(data.token);
+          clearInterval(watcher);
+          locked = false;
+          await tick();
+          route();
+        } else if (data.locked) { shown = ''; show({ connected: true, configured: true, locked: true }); }
+        else note.textContent = status === 403 ? T(`Неверный PIN. Осталось попыток: ${data.left}`, `Wrong PIN. Tries left: ${data.left}`) : data.error;
+      } }, h('h1', T('Вход в панель', 'Sign in')), input, note, enter));
+      input.focus();
+    }
+  };
+  const look = async () => {
+    try { show(await (await fetch('/api/auth')).json()); } catch (e) { show({ connected: false }); }
+  };
+  look();
+  watcher = setInterval(look, 3000);
+}
+
+// -- pages --------------------------------------------------------------------
+
+const head = (title, text) => h('div.pagehead', h('h1', title), text && h('p', text));
+const panel = (title, ...body) => h('section.panel', title && h('h2', title), ...body);
+const table = (columns, rows) => h('div.tablebox', h('table',
+  h('thead', h('tr', columns.map(c => h('th', { class: c.num ? 'num' : '' }, c.label ?? c)))),
+  h('tbody', rows)));
+const facts = pairs => h('dl', pairs.filter(Boolean).map(([k, v]) => [h('dt', k), h('dd', v)]));
+const loading = () => h('p.muted', T('Читаю с телефона…', 'Reading from the phone…'));
+
+const PAGES = {};
+
+PAGES.overview = root => {
+  const phone = xray();
+  const vital = (name, series, options, read) => {
+    const value = h('div.value', '–'), note = h('div.muted', ''), chart = spark(series, options);
+    const node = h('div.vital', h('div', h('div.muted', name), value, note),
+      h('div', chart, series.length > 1 && h('div.legend', series.map(s => h('span', h('i', { style: `background:var(${s.color})` }), s.name)))));
+    node.refresh = m => { const [v, unit, sub] = read(m); fill(value, v, unit && h('small', unit)); note.textContent = sub; chart.draw(); };
+    return node;
+  };
+  const vitals = [
+    vital(T('Процессор', 'Processor'), [{ key: 'cpu', name: T('Загрузка', 'Load'), color: '--s1' }], { max: 100, format: v => v.toFixed(1) + ' %' },
+      m => [Math.round(m.cpu[0]), '%', T('очередь ', 'load ') + m.load.map(v => v.toFixed(2)).join(' / ')]),
+    vital(T('Память', 'Memory'), [{ key: 'mem', name: T('Занято', 'Used'), color: '--s1' }], { max: 100, format: v => v.toFixed(1) + ' %' },
+      m => [bytes(m.mem.total - m.mem.available), '', T('из ', 'of ') + bytes(m.mem.total)]),
+    vital(T('Самая горячая точка', 'Hottest spot'), [{ key: 'temp', name: T('Температура', 'Temperature'), color: '--s2' }], { min: 15, max: 80, format: deg },
+      m => { const hot = m.thermal.reduce((a, b) => (b[1] > a[1] ? b : a), ['', 0]); return [Math.round(hot[1]), '°C', hot[0].replace('-thermal', '')]; }),
+    vital(T('Сеть', 'Network'), [{ key: 'rx', name: T('Приём', 'Down'), color: '--s1' }, { key: 'tx', name: T('Отдача', 'Up'), color: '--s2' }], { format: v => bytes(v) + T('/с', '/s') },
+      m => { const all = Object.values(m.net); const rx = all.reduce((a, v) => a + v.rx_rate, 0), tx = all.reduce((a, v) => a + v.tx_rate, 0); return [bytes(rx), T('/с', '/s'), T('отдача ', 'up ') + bytes(tx) + T('/с', '/s')]; }),
+    vital(T('Сигнал Wi-Fi', 'Wi-Fi signal'), [{ key: 'wifi', name: T('Сигнал', 'Signal'), color: '--s1' }], { max: 100, format: v => Math.round(v) + ' %' },
+      m => [m.wifi ? m.wifi.signal : '–', m.wifi ? '%' : '', m.wifi ? m.wifi.ssid : T('не подключён', 'not connected')]),
+  ];
+  const alerts = h('ul.alerts');
+  const find = h('button', { onclick: async () => {
+    find.disabled = true;
+    toast(T('Подаю сигнал на телефоне…', 'Signalling on the phone…'));
+    const r = await act('find_phone', {});
+    find.disabled = false;
+    if (r) toast(!r.sound ? T('Телефон не смог проиграть звук', 'The phone could not play the sound') : r.light ? T('Телефон сыграл звук и помигал вспышкой', 'The phone played a sound and blinked the flash') : T('Телефон сыграл звук. Вспышка мигает только с правами админа.', 'The phone played a sound. The flash blinks only with admin rights.'), !r.sound);
+  } }, T('Найти телефон', 'Find the phone'));
+  fill(root, h('div.row.spread.pagehead', h('h1', T('Обзор', 'Overview')), find),
+    h('div.overview',
+      h('section.panel.xray', phone,
+        h('div.scale', '25 °C', h('i'), '85 °C'),
+        h('p.muted', { style: 'font-size:12px;margin-top:6px' }, T('Схема, не в масштабе. Наведите на блок.', 'Schematic, not to scale. Hover a block.'))),
+      h('div.stack', panel(T('Что требует внимания', 'Needs attention'), alerts), panel(null, vitals))));
+  return {
+    update(m) {
+      phone.update(m);
+      vitals.forEach(v => v.refresh(m));
+      const list = [];
+      const add = (level, text) => list.push(h('li', h('span.dot.' + level), h('span', text)));
+      const hot = Math.max(...m.thermal.map(z => z[1]));
+      if (hot >= 80) add('bad', T(`Перегрев: ${Math.round(hot)} °C`, `Overheating: ${Math.round(hot)} °C`));
+      else if (hot >= 65) add('warn', T(`Телефон горячий: ${Math.round(hot)} °C`, `The phone is hot: ${Math.round(hot)} °C`));
+      if (m.failed.length) add('bad', T('Службы с ошибкой: ', 'Failed services: ') + m.failed.join(', '));
+      if (!m.nosuspend) add('serious', T('Сон не выключен: телефон уснёт через пару минут без связи', 'Auto-suspend is on: the phone will sleep after a couple of idle minutes'));
+      if (m.disk.used / m.disk.total > .85) add('warn', T('Диск заполнен больше чем на 85 %', 'Disk is more than 85 % full'));
+      if (m.mem.available / m.mem.total < .1) add('warn', T('Свободной памяти меньше 10 %', 'Less than 10 % of memory is free'));
+      if (m.battery && m.battery.design && m.battery.full / m.battery.design < .8) add('warn', T('Батарея сильно изношена', 'The battery is badly worn'));
+      if (m.battery && m.battery.temp >= 42) add('bad', T('Батарея греется, проверьте, не вздулась ли она', 'The battery is warm, check that it is not swelling'));
+      if (m.remoteproc.some(r => r[1] !== 'running')) add('warn', T('Один из сопроцессоров остановлен', 'A coprocessor is stopped'));
+      fill(alerts, list.length ? list : h('li', h('span.dot.good'), h('span', T('Всё в порядке', 'All good'))));
+    },
+  };
+};
+
+PAGES.hardware = root => {
+  const clusters = [0, 1].map(() => h('div.cores'));
+  const zones = h('div.tiles'), battery = h('div'), chargers = h('div'), proc = h('div'), lights = h('div.stack', loading());
+  fill(root, head(T('Железо', 'Hardware')),
+    h('div.columns',
+      panel(T('Ядра процессора', 'CPU cores'),
+        h('p.muted', T('Энергоэффективные', 'Efficiency cores')), clusters[0],
+        h('p.muted', { style: 'margin-top:14px' }, T('Производительные', 'Performance cores')), clusters[1]),
+      panel(T('Батарея и питание', 'Battery and power'), battery, h('div', { style: 'margin-top:14px' }, chargers)),
+      panel(T('Датчики температуры', 'Temperature sensors'), zones),
+      h('div.stack',
+        panel(T('Свет и подсветка', 'Lights'), lights),
+        panel(T('Сопроцессоры', 'Coprocessors'), proc))));
+  const loadLights = async () => {
+    const k = await act('kernel', {});
+    if (!k) return;
+    fill(lights, k.lights.map(l => {
+      const name = l.kind === 'backlight' ? T('Подсветка экрана', 'Screen backlight') : l.id === 'white:flash' ? T('Белая вспышка', 'White flash') : l.id === 'yellow:flash' ? T('Жёлтая вспышка', 'Yellow flash') : l.id;
+      const set = v => act('kernel_set', { kind: l.kind, target: l.id, value: v }, T('Готово', 'Done'), loadLights);
+      return h('div.row.spread', h('span', name, h('span.muted', `  ${l.value} / ${l.max}`)),
+        l.kind === 'led'
+          ? h('button.small', { onclick: () => set(l.value ? 0 : l.max) }, l.value ? T('Погасить', 'Turn off') : T('Зажечь', 'Turn on'))
+          : h('input', { type: 'range', min: 0, max: l.max, value: l.value, 'aria-label': name, onchange: e => set(e.target.value) }));
+    }));
+  };
+  loadLights();
+  return {
+    update(m) {
+      clusters.forEach((box, c) => fill(box, [0, 1, 2, 3].map(i => {
+        const n = c * 4 + i, used = m.cpu[n + 1] || 0;
+        return h('div.core', h('div.bar', h('i', { style: `height:${used}%` })),
+          h('div', Math.round(used) + ' %'), h('div.muted', ghz(m.freq[n])), h('div.muted', deg(zone(m, new RegExp(`^cpu${n}-`)))));
+      })));
+      fill(zones, [...m.thermal].sort((a, b) => b[1] - a[1]).map(([name, t]) =>
+        h('div.tile', { style: `border-left-color:${heat(t)}` }, h('b', t.toFixed(1) + ' °C'), h('span', name.replace('-thermal', '')))));
+      const b = m.battery;
+      fill(battery, b ? facts([
+        [T('Заряд', 'Charge'), `${b.capacity} %, ${b.status}`],
+        [T('Ёмкость', 'Capacity'), `${Math.round(b.full / 1000)} ${T('мА·ч из заводских', 'mAh of factory')} ${Math.round(b.design / 1000)} (${Math.round(b.full / b.design * 100)} %)`],
+        [T('Напряжение', 'Voltage'), b.voltage.toFixed(3) + T(' В', ' V')],
+        [T('Ток', 'Current'), b.current.toFixed(3) + T(' А', ' A')],
+        [T('Температура', 'Temperature'), deg(b.temp)],
+        [T('Тип', 'Type'), b.technology],
+      ]) : h('p.muted', T('Нет данных', 'No data')));
+      fill(chargers, m.chargers.map(c => facts([
+        [T('Зарядка', 'Charger'), c.online ? T('кабель подключён', 'cable connected') : T('кабеля нет', 'no cable')],
+        [T('Лимит тока', 'Current limit'), c.current_max.toFixed(2) + T(' А', ' A')],
+        [T('Тип порта', 'Port type'), c.usb_type],
+      ])));
+      fill(proc, facts(m.remoteproc.map(([name, state]) => [
+        ({ slpi: T('Датчики', 'Sensors'), adsp: T('Звук', 'Audio'), cdsp: T('Вычисления', 'Compute') })[name] || T('Модем и Wi-Fi', 'Modem and Wi-Fi'),
+        h('span.state', h('span.dot.' + (state === 'running' ? 'good' : 'bad')), state)])));
+    },
+  };
+};
+
+PAGES.network = root => {
+  const devices = h('div', loading()), saved = h('div'), found = h('div'), ports = h('div');
+  const scanButton = h('button.primary', T('Найти сети', 'Scan for networks'));
+  const load = async () => {
+    const n = await act('network', {});
+    if (!n) return;
+    fill(devices, n.devices.map(d => h('div', { style: 'margin-bottom:16px' },
+      h('p', h('strong', d.device), ' ', h('span.tag', (d.state || '').replace(/^\d+ \((.*)\)$/, '$1'))),
+      facts([
+        d.connection && [T('Подключение', 'Connection'), d.connection],
+        d.addresses.length && [T('Адрес', 'Address'), d.addresses.join(', ')],
+        d.gateway && [T('Шлюз', 'Gateway'), d.gateway],
+        d.dns.length && ['DNS', d.dns.join(', ')],
+        d.mac && ['MAC', d.mac],
+      ]))));
+    fill(saved,
+      h('div.row.spread', { style: 'margin-bottom:10px' }, h('span', 'Wi-Fi ' + (n.radio ? T('включён', 'is on') : T('выключен', 'is off'))),
+        h('button.small', { onclick: () => act('wifi_radio', { on: !n.radio }, T('Готово', 'Done'), load) }, n.radio ? T('Выключить', 'Turn off') : T('Включить', 'Turn on'))),
+      table([T('Сохранённая сеть', 'Saved network'), ''], n.saved.map(c => h('tr',
+        h('td', c.name, ' ', c.active && h('span.tag', T('сейчас', 'current'))),
+        h('td.actions', h('button.small.danger', { onclick: () => act('wifi_forget', { name: c.name }, T('Сеть забыта', 'Network forgotten'), load) }, T('Забыть', 'Forget')))))));
+    fill(ports, table([T('Протокол', 'Protocol'), T('Адрес', 'Address'), T('Программа', 'Program')],
+      n.ports.map(p => h('tr', h('td', p.proto), h('td.mono', p.address), h('td', p.process || h('span.muted', T('видно с правами админа', 'needs admin rights')))))));
+  };
+  scanButton.onclick = async () => {
+    scanButton.disabled = true;
+    fill(found, loading());
+    const list = await act('wifi_scan', {});
+    scanButton.disabled = false;
+    fill(found, list && table([T('Сеть', 'Network'), { label: T('Сигнал', 'Signal') }, T('Защита', 'Security'), { label: T('Канал', 'Channel'), num: true }, ''],
+      list.map(w => h('tr', h('td', w.ssid, ' ', w.active && h('span.tag', T('сейчас', 'current'))),
+        h('td', h('div.meter', { style: 'width:90px', title: w.signal + ' %' }, h('i', { style: `width:${w.signal}%` }))),
+        h('td', w.security || T('открытая', 'open')), h('td.num', w.channel),
+        h('td.actions', !w.active && h('button.small', { onclick: () => join(w) }, T('Подключить', 'Join')))))));
+  };
+  const join = async w => {
+    let password = '';
+    if (w.security) {
+      password = await askText(w.ssid, T('Пароль сети. Он уйдёт на телефон и сохранится там.', 'Network password. It is sent to the phone and saved there.'), 'password', T('Подключить', 'Join'));
+      if (!password) return;
+    }
+    act('wifi_connect', { ssid: w.ssid, password }, T('Подключено', 'Connected'), load);
+  };
+  fill(root, head(T('Сеть', 'Network')),
+    h('div.columns',
+      panel(T('Интерфейсы', 'Interfaces'), devices),
+      h('div.stack', panel('Wi-Fi', saved, h('div', { style: 'margin:14px 0' }, scanButton), found), panel(T('Открытые порты', 'Listening ports'), ports))));
+  load();
+};
+
+PAGES.services = root => {
+  let all = [], filter = 'running';
+  const box = h('div', loading()), search = h('input', { type: 'search', placeholder: T('Найти службу', 'Find a service'), oninput: () => draw() });
+  const tabs = h('div.row');
+  const showLog = async unit => {
+    const text = await act('unit_log', { unit });
+    if (text !== undefined) dialog(unit, h('div', { style: 'max-height:60vh;overflow:auto' }, h('pre.mono', text || T('В журнале пусто', 'No journal entries'))), [{ label: T('Закрыть', 'Close'), value: () => true }], true);
+  };
+  const button = (row, action, label, danger) => h('button.small' + (danger ? '.danger' : ''), {
+    onclick: () => act('service_action', { unit: row.unit, action }, `${row.unit}: ${label.toLowerCase()} ${T('выполнено', 'done')}`, load),
+  }, label);
+  const draw = () => {
+    const q = search.value.toLowerCase();
+    const rows = all.filter(r => (r.unit + ' ' + r.description).toLowerCase().includes(q) && (q || filter === 'all' ||
+      (filter === 'running' && r.sub === 'running') || (filter === 'failed' && r.active === 'failed') ||
+      (filter === 'enabled' && r.enabled === 'enabled') || (filter === 'masked' && r.enabled === 'masked')));
+    fill(tabs, [['running', T('Работают', 'Running')], ['enabled', T('В автозапуске', 'Enabled')], ['failed', T('С ошибкой', 'Failed')], ['masked', T('Заблокированы', 'Masked')], ['all', T('Все', 'All')]]
+      .map(([key, label]) => h('button.small' + (filter === key ? '.primary' : ''), { onclick: () => { filter = key; draw(); } }, label)));
+    fill(box, rows.length ? table([T('Служба', 'Service'), T('Состояние', 'State'), T('Автозапуск', 'At boot'), ''], rows.map(r => h('tr',
+      h('td', h('div', r.unit.replace(/\.service$/, ''), ' ', r.protected && h('span.tag', T('держит доступ', 'keeps access'))), h('div.muted', { style: 'font-size:12px' }, r.description)),
+      h('td', h('span.state', h('span.dot' + (r.active === 'failed' ? '.bad' : r.active === 'active' ? '.good' : '')), r.sub)),
+      h('td.muted', r.enabled || '–'),
+      h('td.actions',
+        h('button.small', { onclick: () => showLog(r.unit) }, T('Журнал', 'Log')),
+        r.active === 'active' ? [button(r, 'restart', T('Перезапуск', 'Restart')), button(r, 'stop', T('Стоп', 'Stop'), true)] : r.enabled !== 'masked' && button(r, 'start', T('Запуск', 'Start')),
+        r.enabled === 'enabled' && button(r, 'disable', T('Из автозапуска', 'Disable'), true),
+        r.enabled === 'disabled' && button(r, 'enable', T('В автозапуск', 'Enable')),
+        r.enabled === 'masked' ? button(r, 'unmask', T('Разблокировать', 'Unmask')) : button(r, 'mask', T('Блок', 'Mask'), true)))))
+      : h('p.muted', T('Ничего не найдено', 'Nothing matches')));
+  };
+  const load = async () => { const list = await act('services', {}); if (list) { all = list; draw(); } };
+  fill(root, head(T('Службы', 'Services'), T('Службы с пометкой «держит доступ» нельзя остановить без ввода их имени.', 'Services marked "keeps access" cannot be stopped without typing their name.')),
+    panel(null, h('div.toolbar', search, tabs), box));
+  load();
+};
+
+PAGES.processes = root => {
+  let all = [], order = 'cpu', alive = true, touched = 0;
+  const box = h('div', loading()), search = h('input', { type: 'search', placeholder: T('Найти процесс', 'Find a process'), oninput: () => draw() });
+  const pause = h('input', { type: 'checkbox' });
+  box.addEventListener('pointerdown', () => { touched = Date.now(); });
+  const signal = async (p, name, label) => {
+    if (!await ask(label, h('p', h('strong', `${p.name} (${p.pid})`), h('br'), h('span.muted.mono', p.cmd.slice(0, 120))), label)) return;
+    act('process_signal', { pid: p.pid, signal: name }, T('Сигнал отправлен', 'Signal sent'), load);
+  };
+  const sorter = (key, label) => h('button', { onclick: () => { order = key; draw(); } }, label + (order === key ? ' ↓' : ''));
+  const draw = () => {
+    const q = search.value.toLowerCase();
+    const rows = all.filter(p => (p.cmd + ' ' + p.name + ' ' + p.user).toLowerCase().includes(q)).sort((a, b) => b[order] - a[order]);
+    fill(box, table([T('Процесс', 'Process'), T('Пользователь', 'User'), { label: sorter('cpu', 'CPU'), num: true }, { label: sorter('rss', T('Память', 'Memory')), num: true }, ''],
+      rows.map(p => h('tr', h('td', h('div', p.name, h('span.muted', '  ' + p.pid), p.panel && [' ', h('span.tag', T('это сама панель', 'the panel itself'))]), h('div.muted.mono', p.cmd.slice(0, 90))), h('td', p.user),
+        h('td.num', p.cpu.toFixed(1) + ' %'), h('td.num', bytes(p.rss)),
+        h('td.actions', !p.panel && [h('button.small', { onclick: () => signal(p, 'TERM', T('Завершить', 'End')) }, T('Завершить', 'End')), h('button.small.danger', { onclick: () => signal(p, 'KILL', T('Убить', 'Kill')) }, T('Убить', 'Kill'))])))));
+  };
+  const load = async () => {
+    try { all = await call('processes'); draw(); } catch (e) { fill(box, h('p.muted', e.message)); }
+  };
+  const loop = async () => {
+    if (!alive) return;
+    if (!document.hidden && !pause.checked && !box.matches(':hover') && Date.now() - touched > 8000) await load();
+    setTimeout(loop, 3000);
+  };
+  fill(root, head(T('Процессы', 'Processes'), T('Список обновляется сам и замирает под курсором и после касания. CPU: доля одного ядра.', 'The list refreshes itself and holds still under the pointer or after a touch. CPU is a share of one core.')),
+    panel(null, h('div.toolbar', search, h('label.check', pause, T('Не обновлять', 'Freeze'))), box));
+  load().then(() => setTimeout(loop, 3000));
+  return { leave() { alive = false; } };
+};
+
+PAGES.ssh = root => {
+  const settings = h('div.stack'), keys = h('div', loading()), live_ = h('div'), history_ = h('div');
+  const OPTIONS = {
+    password_login: [T('Вход по паролю', 'Password sign-in'), { yes: T('разрешён', 'allowed'), no: T('запрещён, только ключ', 'off, keys only') }],
+    root_login: [T('Вход под root', 'Root sign-in'), { no: T('запрещён', 'off'), 'prohibit-password': T('только по ключу', 'keys only') }],
+    max_auth_tries: [T('Попыток пароля за подключение', 'Tries per connection'), {}],
+    idle_check: [T('Проверять молчащие подключения', 'Probe idle connections'), { 0: T('нет', 'no'), 60: T('раз в минуту', 'every minute'), 300: T('раз в 5 минут', 'every 5 minutes') }],
+    forwarding: [T('Проброс портов через телефон', 'Port forwarding through the phone'), { yes: T('разрешён', 'allowed'), no: T('запрещён', 'off') }],
+  };
+  const keepOrRevert = async seconds => {
+    let left = seconds, close = null;
+    const count = h('strong');
+    const down = () => { count.textContent = Math.max(0, left); if (left-- <= 0 && close) close('late'); };
+    down();
+    const clock = setInterval(down, 1000);
+    const answer = await dialog(T('Оставить новые настройки SSH?', 'Keep the new SSH settings?'), [
+      h('p', T('Они уже действуют. Без подтверждения прежние вернутся сами через ', 'They are in effect. Without a confirmation the old ones return in '), count, T(' с.', ' s.')),
+      h('p.muted', T('Сначала открой новое SSH-подключение и проверь, что сам можешь войти. Вход панели проверится автоматически.', 'First open a new SSH connection and check that you can still get in. The panel’s own sign-in is checked automatically.')),
+    ], [{ label: T('Вернуть как было', 'Revert'), value: () => 'revert' }, { label: T('Оставить', 'Keep'), cls: '.primary', value: () => 'keep' }], false, done => { close = done; });
+    clearInterval(clock);
+    if (answer === 'keep') await act('ssh_confirm', {}, T('Настройки сохранены', 'Settings kept'));
+    else if (answer === 'late') toast(T('Время вышло, вернулись прежние настройки', 'Time ran out, the old settings are back'), true);
+    else await act('ssh_revert', {}, T('Прежние настройки на месте', 'The old settings are back'));
+    loadSettings();
+  };
+  const apply = async params => {
+    const r = await act('ssh_apply', params);
+    if (r) keepOrRevert(r.pending); else loadSettings();
+  };
+  const closed = () => fill(settings, h('p.muted', T('Настройки сервера SSH читаются и меняются с правами администратора.', 'Reading and changing the SSH server settings needs administrator rights.')),
+    h('div.row', h('button.primary', { onclick: () => loadSettings() }, T('Показать настройки', 'Show the settings'))));
+  const loadSettings = async () => {
+    const s = await act('ssh_settings', {});
+    if (!s) return closed();
+    const picks = {};
+    fill(settings, Object.entries(OPTIONS).map(([key, [label, words]]) => {
+      const now = s.current[key], values = s.options[key].includes(now) ? s.options[key] : [now, ...s.options[key]];
+      picks[key] = h('select', { 'aria-label': label }, values.map(v => h('option', { value: v, selected: v === now }, words[v] || v)));
+      return h('div.row.spread', h('span', label), picks[key]);
+    }),
+    h('p.muted', T(`Порт ${s.ports.join(', ')}. Здесь он не меняется: файрвол телефона открывает только 22.`, `Port ${s.ports.join(', ')}. It is not changed here: the phone’s firewall opens only 22.`)),
+    h('div.row',
+      h('button.primary', { onclick: () => {
+        const changed = Object.fromEntries(Object.entries(picks).filter(([k, el]) => el.value !== s.current[k]).map(([k, el]) => [k, el.value]));
+        if (!Object.keys(changed).length) return toast(T('Ничего не изменено', 'Nothing changed'));
+        apply({ settings: changed });
+      } }, T('Применить', 'Apply')),
+      s.custom && h('button', { onclick: () => apply({ reset: true }) }, T('Вернуть по умолчанию', 'Restore defaults'))));
+    if (s.pending != null) keepOrRevert(s.pending);
+  };
+  const loadInfo = async () => {
+    const i = await act('ssh_info', {});
+    if (!i) return;
+    fill(keys, table([T('Ключ', 'Key'), T('Тип', 'Type'), T('Отпечаток', 'Fingerprint'), ''], i.keys.map(k => h('tr',
+      h('td', k.comment || T('без подписи', 'no comment'), k.panel && [' ', h('span.tag', T('ключ панели', 'the panel’s key'))]),
+      h('td.muted', k.type.replace('ssh-', '')), h('td.mono.muted.wrap', k.id),
+      h('td.actions', !k.panel && h('button.small.danger', { onclick: () => act('ssh_key_remove', { id: k.id, label: k.comment || k.id }, T('Ключ удалён', 'Key removed'), loadInfo) }, T('Удалить', 'Remove')))))));
+    fill(live_, i.sessions.length ? table([T('Откуда', 'From'), T('Пользователь', 'User'), T('С какого времени', 'Since'), ''], i.sessions.map(s => h('tr',
+      h('td', s.address, s.panel && [' ', h('span.tag', T('панель', 'panel'))]), h('td', s.user), h('td.muted', s.since),
+      h('td.actions', !s.panel && h('button.small.danger', { onclick: () => act('ssh_disconnect', { id: s.id, label: s.address }, T('Сеанс закрыт', 'Session closed'), loadInfo) }, T('Отключить', 'Disconnect'))))))
+      : h('p.muted', T('Никого', 'Nobody')));
+    fill(history_, i.sign_ins.length ? h('div', { style: 'max-height:360px;overflow:auto' }, table([T('Когда', 'When'), T('Итог', 'Result'), T('Пользователь', 'User'), T('Откуда', 'From'), T('Чем', 'With')], i.sign_ins.map(r => h('tr',
+      h('td.muted', new Date(r.t).toLocaleString(lang, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })),
+      h('td', h('span.state', h('span.dot.' + (r.ok ? 'good' : 'bad')), r.ok ? T('вошёл', 'in') : T('отказ', 'refused'))),
+      h('td', r.user), h('td', r.address), h('td.muted', r.method === 'publickey' ? T('ключ ', 'key ') + r.key : r.method ? T('пароль', 'password') : ''))))) : h('p.muted', T('С загрузки телефона входов не было', 'No sign-ins since the phone started')));
+  };
+  const newKey = h('textarea', { rows: 3, placeholder: 'ssh-ed25519 AAAA… user@computer', 'aria-label': T('Открытый ключ', 'Public key') });
+  const first = h('input', { type: 'password', autocomplete: 'new-password', placeholder: T('Новый пароль', 'New password'), 'aria-label': T('Новый пароль', 'New password') });
+  const again = h('input', { type: 'password', autocomplete: 'new-password', placeholder: T('Ещё раз', 'Repeat'), 'aria-label': T('Ещё раз', 'Repeat') });
+  fill(root, head('SSH', T('Кто и как может подключаться к самому телефону.', 'Who can connect to the phone itself, and how.')),
+    h('div.stack',
+      h('div.columns',
+        panel(T('Настройки входа', 'Sign-in settings'), settings),
+        panel(T('Пароль пользователя телефона', 'The phone user’s password'),
+          h('p.muted', T('Им входят по SSH и открывают права админа. Запиши новый, прежде чем менять.', 'It signs in over SSH and unlocks admin rights. Write the new one down before changing it.')),
+          h('form.stack', { onsubmit: e => {
+            e.preventDefault();
+            if (first.value !== again.value) return toast(T('Пароли не совпадают', 'The passwords differ'), true);
+            act('set_password', { password: first.value }, T('Пароль изменён', 'Password changed'), () => { first.value = again.value = ''; });
+          } }, h('div.row', first, again), h('div.row', h('button', T('Сменить пароль', 'Change password')))))),
+      panel(T('Ключи', 'Keys'), keys,
+        h('form.stack', { style: 'margin-top:14px', onsubmit: e => { e.preventDefault(); act('ssh_key_add', { key: newKey.value.trim() }, T('Ключ добавлен', 'Key added'), () => { newKey.value = ''; return loadInfo(); }); } },
+          newKey, h('div.row', h('button', T('Добавить ключ', 'Add key'))))),
+      panel(T('Кто сейчас подключён', 'Connected now'), live_),
+      panel(T('Журнал входов', 'Sign-in history'), history_)));
+  if (live.state && live.state.admin) loadSettings(); else closed();
+  loadInfo();
+};
+
+PAGES.console = root => {
+  const out = h('div.term.mono', { role: 'log' });
+  const input = h('input.mono.grow', { placeholder: T('Команда, например: df -h', 'A command, for example df -h'), autocomplete: 'off', spellcheck: 'false', autocapitalize: 'off', 'aria-label': T('Команда', 'Command') });
+  const asRoot = h('input', { type: 'checkbox' });
+  const past = JSON.parse(sessionStorage.getItem('panel.commands') || '[]');
+  let at = past.length;
+  input.addEventListener('keydown', e => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    e.preventDefault();
+    at = Math.max(0, Math.min(past.length, at + (e.key === 'ArrowUp' ? -1 : 1)));
+    input.value = past[at] || '';
+  });
+  const run = async () => {
+    const command = input.value.trim();
+    if (!command) return;
+    past.push(command); past.splice(0, past.length - 50); at = past.length;
+    sessionStorage.setItem('panel.commands', JSON.stringify(past));
+    input.value = '';
+    const result = h('div.muted', T('Выполняется…', 'Running…'));
+    const entry = h('div', h('div.cmd', (asRoot.checked ? '# ' : '$ ') + command), result);
+    out.append(entry); out.scrollTop = out.scrollHeight;
+    try {
+      const r = await call('run_command', { command, as_root: asRoot.checked });
+      result.replaceWith(h('pre', (r.cut ? T('[начало обрезано]\n', '[the beginning is cut]\n') : '') + r.output));
+      if (r.timed_out) entry.append(h('div.bad-text', T('Остановлено: команда работала дольше 60 с', 'Stopped: the command ran past 60 s')));
+      else if (r.code !== 0) entry.append(h('div.bad-text', T(`Код возврата ${r.code}`, `Exit code ${r.code}`)));
+    } catch (e) {
+      result.textContent = e.message === 'cancelled' ? T('Отменено', 'Cancelled') : e.message;
+    }
+    out.scrollTop = out.scrollHeight;
+    input.focus();
+  };
+  fill(root, head(T('Консоль', 'Console'), T('Команда выполняется на телефоне и возвращает вывод. Это не терминал: программы, которые ждут ввода или рисуют весь экран, здесь не работают. Нужны права админа.', 'Runs a command on the phone and shows its output. It is not a terminal: programs that wait for input or draw full screen do not work here. Needs administrator rights.')),
+    panel(null, out, h('form.toolbar', { onsubmit: e => { e.preventDefault(); run(); } }, input, h('label.check', asRoot, T('От имени root', 'As root')), h('button.primary', T('Выполнить', 'Run')))));
+  input.focus();
+};
+
+PAGES.logs = root => {
+  const box = h('div.log.mono', loading());
+  const priority = h('select', { 'aria-label': T('Важность', 'Severity') },
+    h('option', { value: '' }, T('Все записи', 'Everything')), h('option', { value: '4' }, T('Предупреждения и ошибки', 'Warnings and errors')), h('option', { value: '3' }, T('Только ошибки', 'Errors only')));
+  const query = h('input', { type: 'search', placeholder: T('Искать в тексте', 'Search the text') });
+  const kernelOnly = h('input', { type: 'checkbox' });
+  const load = async () => {
+    fill(box, loading());
+    const rows = await act('logs', { priority: priority.value, query: query.value, kernel: kernelOnly.checked });
+    if (!rows) return;
+    fill(box, rows.length ? rows.map(r => h('div.p' + r.p, h('span.muted', new Date(r.t).toLocaleString(lang, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })), h('span', r.s), h('span', r.m))) : h('p.muted', T('Записей нет', 'No entries')));
+    box.scrollTop = box.scrollHeight;
+  };
+  priority.onchange = load; kernelOnly.onchange = load;
+  fill(root, head(T('Журнал', 'Logs'), T('Текущая загрузка, последние 300 подходящих записей.', 'This boot, the last 300 matching entries.')),
+    panel(null, h('form.toolbar', { onsubmit: e => { e.preventDefault(); load(); } }, priority, query, h('label.check', kernelOnly, T('Только ядро', 'Kernel only')), h('button.primary', T('Обновить', 'Refresh'))), box));
+  load();
+};
+
+PAGES.kernel = root => {
+  const keep = h('input', { type: 'checkbox' });
+  const cpu = h('div.stack', loading()), others = h('div.stack'), modules = h('div'), saved = h('div'), results = h('div');
+  // reload whatever happened, so a refused value does not stay in its selector
+  const set = (kind, target, value) => act('kernel_set', { kind, target, value, persist: keep.checked },
+    keep.checked ? T('Применено и сохранено', 'Applied and saved') : T('Применено до перезагрузки', 'Applied until reboot')).then(load);
+  const choose = (label, options, current, onpick, show = v => v) => h('div.row.spread', h('span', label),
+    h('select', { 'aria-label': label, onchange: e => onpick(e.target.value) }, options.map(o => h('option', { value: o, selected: String(o) === String(current) }, show(o)))));
+  let moduleRows = [];
+  const moduleSearch = h('input', { type: 'search', placeholder: T('Найти модуль', 'Find a module'), oninput: () => drawModules() });
+  const moduleName = h('input', { placeholder: T('Имя модуля', 'Module name') });
+  const drawModules = () => {
+    const q = moduleSearch.value.toLowerCase();
+    fill(modules, h('div', { style: 'max-height:380px;overflow:auto' }, table([T('Модуль', 'Module'), { label: T('Размер', 'Size'), num: true }, T('Используется', 'Used by'), ''],
+      moduleRows.filter(m => m.name.includes(q)).map(m => h('tr', h('td', m.name, ' ', m.protected && h('span.tag', T('важный', 'vital'))), h('td.num', bytes(m.size)),
+        h('td.muted', m.by || (m.refs ? String(m.refs) : '')),
+        h('td.actions', h('button.small', { disabled: m.refs > 0, onclick: () => set('module_unload', m.name, '') }, T('Выгрузить', 'Unload')),
+          h('button.small.danger', { onclick: () => act('kernel_set', { kind: 'module_blacklist', target: m.name }, T('Не будет загружаться после перезагрузки', 'Will not load after reboot'), load) }, T('Запретить', 'Block')))))))) ;
+  };
+  const load = async () => {
+    const k = await act('kernel', {});
+    if (!k) return;
+    fill(cpu, k.cpu.map((c, i) => h('div.stack',
+      h('strong', i === 0 ? T('Энергоэффективные ядра', 'Efficiency cores') : T('Производительные ядра', 'Performance cores')),
+      choose(T('Режим частоты', 'Governor'), c.governors, c.governor, v => set('governor', c.id, v)),
+      choose(T('Минимум', 'Minimum'), c.frequencies, c.min, v => set('min_freq', c.id, v), ghz),
+      choose(T('Максимум', 'Maximum'), c.frequencies, c.max, v => set('max_freq', c.id, v), ghz))));
+    fill(others,
+      k.devfreq.map(d => choose(d.id.includes('gpu') ? T('Графика, режим частоты', 'GPU governor') : T('Накопитель, режим частоты', 'Storage controller governor'), d.governors, d.governor, v => set('devfreq_governor', d.id, v))),
+      k.disks.length && choose(T('Планировщик ввода-вывода (sda)', 'I/O scheduler (sda)'), k.disks[0].schedulers, k.disks[0].scheduler, v => set('scheduler', k.disks[0].id, v)),
+      k.zram.map(z => facts([[T('Сжатая подкачка', 'Compressed swap'), `${bytes(z.size)}, ${z.algorithm}`]])));
+    moduleRows = k.modules; drawModules();
+    fill(saved, k.persisted.length ? table([T('Настройка', 'Setting'), T('Файл', 'File'), ''], k.persisted.map(p => h('tr', h('td.mono', p.line), h('td.muted.mono', p.file),
+      h('td.actions', h('button.small.danger', { onclick: () => act('forget_persisted', { kind: p.kind, line: p.line }, T('Убрано, значение вернётся после перезагрузки', 'Removed; the default returns after reboot'), load) }, T('Убрать', 'Remove'))))))
+      : h('p.muted', T('Панель ничего не сохраняла: после перезагрузки всё будет по умолчанию.', 'The panel has saved nothing: a reboot restores the defaults.')));
+  };
+  const sysctlQuery = h('input', { type: 'search', placeholder: T('Например, swappiness или net.ipv4', 'For example swappiness or net.ipv4') });
+  const search = async () => {
+    const rows = await act('sysctl', { query: sysctlQuery.value });
+    if (!rows) return;
+    fill(results, table([T('Параметр', 'Key'), T('Значение', 'Value'), ''], rows.map(r => {
+      const input = h('input.mono', { value: r.value, disabled: !r.writable, 'aria-label': r.key });
+      return h('tr', h('td.mono', r.key), h('td', input), h('td.actions', r.writable && h('button.small', { onclick: () => set('sysctl', r.key, input.value) }, T('Применить', 'Apply'))));
+    })), rows.length === 150 && h('p.muted', T('Показаны первые 150, уточните запрос.', 'First 150 shown, narrow the search.')));
+  };
+  fill(root, head(T('Настройки ядра', 'Kernel settings'), T('Изменения действуют сразу. Чтобы они пережили перезагрузку, отметьте это перед изменением.', 'Changes apply at once. To keep them after a reboot, tick the box before changing.')),
+    h('div.toolbar', h('label.check', keep, T('Сохранять после перезагрузки', 'Keep after reboot'))),
+    h('div.stack',
+      h('div.columns', panel(T('Частоты процессора', 'CPU frequency'), cpu), panel(T('Графика, диск, подкачка', 'GPU, disk, swap'), others)),
+      panel(T('Параметры ядра (sysctl)', 'Kernel parameters (sysctl)'), h('form.toolbar', { onsubmit: e => { e.preventDefault(); search(); } }, sysctlQuery, h('button.primary', T('Найти', 'Search'))), results),
+      panel(T('Модули ядра', 'Kernel modules'), h('form.toolbar', { onsubmit: e => { e.preventDefault(); if (moduleName.value) set('module_load', moduleName.value.trim(), ''); } }, moduleSearch, moduleName, h('button', T('Загрузить', 'Load'))), modules),
+      panel(T('Что панель сохранила на телефоне', 'What the panel saved on the phone'), saved)));
+  load();
+};
+
+function pinForm() {
+  const field = (label, complete) => h('input', { type: 'password', maxlength: 8, autocomplete: complete, placeholder: label, 'aria-label': label });
+  const old = field(T('Нынешний PIN', 'Current PIN'), 'current-password');
+  const next = field(T('Новый PIN', 'New PIN'), 'new-password');
+  const again = field(T('Новый ещё раз', 'New PIN again'), 'new-password');
+  return h('form.stack', { onsubmit: async e => {
+    e.preventDefault();
+    if (next.value.length !== 8) return toast(T('PIN состоит из 8 символов', 'The PIN is 8 characters'), true);
+    if (next.value !== again.value) return toast(T('Новые PIN не совпадают', 'The new PINs differ'), true);
+    const { status, data } = await post('/api/pin', { pin: old.value, new_pin: next.value });
+    if (status === 200) { old.value = next.value = again.value = ''; toast(T('PIN изменён', 'PIN changed')); }
+    else if (data.locked) signin();
+    else toast(status === 403 ? T(`Нынешний PIN неверен. Осталось попыток: ${data.left}`, `Wrong current PIN. Tries left: ${data.left}`) : data.error, true);
+  } }, h('p.muted', T('8 любых символов. Три неверных ввода блокируют панель.', '8 characters of any kind. Three wrong entries lock the panel.')), old, next, again, h('div.row', h('button', T('Сменить PIN', 'Change PIN'))));
+}
+
+PAGES.system = root => {
+  const general = h('div.stack', loading()), list = h('div'), output = h('div'), about = h('div');
+  const load = async () => {
+    const s = await act('system', {});
+    if (!s) return;
+    const name = h('input', { value: s.hostname, 'aria-label': T('Имя телефона', 'Host name') });
+    const zones = h('select', { 'aria-label': T('Часовой пояс', 'Time zone'), onchange: e => act('set_timezone', { zone: e.target.value }, T('Пояс изменён', 'Time zone changed')).then(load) },
+      s.timezones.map(z => h('option', { value: z, selected: z === s.timezone }, z)));
+    const toggle = (label, note, on, onchange) => h('div', h('label.check', h('input', { type: 'checkbox', checked: on, onchange: e => onchange(e.target.checked) }), label), h('div.muted', note));
+    fill(general,
+      h('form.row.spread', { onsubmit: e => { e.preventDefault(); act('set_hostname', { name: name.value }, T('Имя изменено', 'Renamed'), load); } }, h('span', T('Имя телефона', 'Host name')), h('span.row', name, h('button', T('Сменить', 'Rename')))),
+      h('div.row.spread', h('span', T('Часовой пояс', 'Time zone')), zones),
+      h('div.row.spread', h('span', T('Часы', 'Clock')), h('span.state', h('span.dot.' + (s.synced ? 'good' : 'warn')), s.synced ? T('синхронизированы', 'synchronised') : T('не синхронизированы', 'not synchronised'))),
+      toggle(T('Не засыпать', 'Never suspend'), T('Без этого телефон уснёт через пару минут без связи.', 'Without this the phone sleeps after a couple of idle minutes.'), s.nosuspend, v => act('set_autosuspend', { off: v }, T('Готово', 'Done')).then(load)),
+      toggle(T('Графическая оболочка', 'Graphical shell'), T('Вместе с ней уходят её службы. Что телефон без неё не уснёт и сеть останется, не проверено.', 'Its services go with it. That the phone stays awake and on the network without it has not been tested.'), s.graphics, v => act('set_graphics', { on: v }, T('Готово', 'Done')).then(load)));
+  };
+  const query = h('input', { type: 'search', placeholder: T('Название пакета', 'Package name') });
+  const available = h('input', { type: 'checkbox' });
+  const pkg = (action, name) => act('package_action', { action, name }, T('Готово', 'Done'), r => { fill(output, h('pre.mono', r.output)); search(); });
+  const search = async () => {
+    fill(list, loading());
+    const rows = await act('packages', { query: query.value, available: available.checked });
+    fill(list, rows && h('div', { style: 'max-height:380px;overflow:auto' }, table([T('Пакет', 'Package'), T('Версия', 'Version'), ''], rows.map(r => h('tr',
+      h('td', h('div', r.name), r.description && h('div.muted', { style: 'font-size:12px' }, r.description)), h('td.muted.mono', r.version),
+      h('td.actions', available.checked ? h('button.small', { onclick: () => pkg('add', r.name) }, T('Установить', 'Install')) : h('button.small.danger', { onclick: () => pkg('del', r.name) }, T('Удалить', 'Remove'))))))));
+  };
+  const long = async (action, note) => {
+    fill(output, h('p.muted', note));
+    const r = await act('package_action', { action });
+    fill(output, r && h('pre.mono', r.output || T('Всё актуально', 'Everything is up to date')));
+  };
+  const power = action => act('power_action', { action }, action === 'reboot' ? T('Перезагружается, связь вернётся через минуту', 'Rebooting; the link returns in a minute') : T('Выключается', 'Shutting down'));
+  fill(root, head(T('Система', 'System')),
+    h('div.columns',
+      h('div.stack',
+        panel(T('Основное', 'General'), general),
+        panel(T('Питание', 'Power'), h('div.row', h('button', { onclick: () => power('reboot') }, T('Перезагрузить', 'Reboot')), h('button.danger', { onclick: () => power('poweroff') }, T('Выключить', 'Power off')))),
+        panel(T('О телефоне', 'About'), about),
+        live.state && live.state.auth && panel(T('PIN панели', 'Panel PIN'), pinForm())),
+      panel(T('Пакеты', 'Packages'),
+        h('form.toolbar', { onsubmit: e => { e.preventDefault(); search(); } }, query, h('label.check', available, T('в репозитории', 'in the repository')), h('button.primary', T('Найти', 'Search'))),
+        h('div.toolbar', h('button.small', { onclick: () => long('update', T('Обновляю список пакетов…', 'Updating the package index…')) }, T('Обновить список', 'Update index')),
+          h('button.small', { onclick: () => long('upgradable', T('Проверяю, это может занять пару минут…', 'Checking, this can take a couple of minutes…')) }, T('Что можно обновить', 'What can be upgraded'))),
+        output, list)));
+  const i = live.state && live.state.info;
+  if (i) fill(about, facts([[T('Модель', 'Model'), i.model], [T('Система', 'System'), i.os], [T('Ядро', 'Kernel'), i.kernel], [T('Архитектура', 'Architecture'), i.arch]]),
+    h('p.muted', { style: 'margin-top:14px' }, T('Параметры загрузки (только чтение, меняются перепрошивкой)', 'Boot command line (read only, changes need a reflash)')),
+    h('div.mono', { style: 'max-height:120px;overflow:auto;overflow-wrap:anywhere' }, i.cmdline));
+  load(); search();
+};
+
+// -- navigation ---------------------------------------------------------------
+
+const ICONS = {
+  overview: 'M4 4h7v7H4zM13 4h7v4h-7zM13 11h7v9h-7zM4 14h7v6H4z',
+  hardware: 'M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4',
+  network: 'M2 9a15 15 0 0 1 20 0M5 13a10 10 0 0 1 14 0M8.5 16.5a5 5 0 0 1 7 0M12 20h.01',
+  ssh: 'M14.5 3.5a6 6 0 1 0 0 12 6 6 0 0 0 0-12zM10.3 13.7L3 21M6 18l2.5 2.5M16.5 8h.01',
+  services: 'M4 5h16v5H4zM4 14h16v5H4zM7 7.5h.01M7 16.5h.01',
+  processes: 'M3 12h4l3-8 4 16 3-8h4',
+  logs: 'M5 4h14v16H5zM8 8h8M8 12h8M8 16h5',
+  console: 'M3 5h18v14H3zM7 9l3 3-3 3M13 15h4',
+  kernel: 'M4 6h10M18 6h2M4 12h3M11 12h9M4 18h12M20 18h0M16 4v4M9 10v4M18 16v4',
+  system: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2',
+};
+const NAMES = () => ({
+  overview: T('Обзор', 'Overview'), hardware: T('Железо', 'Hardware'), network: T('Сеть', 'Network'), ssh: 'SSH', services: T('Службы', 'Services'),
+  processes: T('Процессы', 'Processes'), logs: T('Журнал', 'Logs'), console: T('Консоль', 'Console'), kernel: T('Ядро', 'Kernel'), system: T('Система', 'System'),
+});
+
+function nav() {
+  const info = live.state && live.state.info;
+  fill($('nav'), h('div.brand', info ? info.model : 'Phone panel', h('small', info ? info.hostname : '')),
+    Object.entries(NAMES()).map(([key, name]) => h('a', { href: '#' + key, 'aria-current': current() === key ? 'page' : null },
+      svg('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.7, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' }, svg('path', { d: ICONS[key] })),
+      h('span', name))));
+  const active = $('nav').querySelector('[aria-current]');
+  if (active) active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+const current = () => (location.hash.slice(1) in ICONS ? location.hash.slice(1) : 'overview');
+
+function route() {
+  if (locked) return;
+  if (page && page.leave) page.leave();
+  tip.hide();
+  document.documentElement.lang = lang;
+  nav();
+  const root = h('div');
+  fill($('page'), root);
+  page = PAGES[current()](root) || {};
+  if (page.update && live.state && live.state.metrics) page.update(live.state.metrics, live.state);
+}
+
+async function start() {
+  if (store.get('theme')) document.documentElement.dataset.theme = store.get('theme');
+  addEventListener('hashchange', route);
+  await tick();
+  // The brand and "about" need the phone's details, which may arrive a moment later.
+  for (let i = 0; i < 10 && !locked && live.state && !live.state.info; i++) await new Promise(r => setTimeout(r, 1000));
+  route();
+}
+start();
