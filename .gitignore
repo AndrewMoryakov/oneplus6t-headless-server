@@ -1,0 +1,10 @@
+# images, keys and local secrets never belong here
+*.img
+*.img.xz
+*.pub
+*-key
+id_*
+*.nmconnection
+*.env
+mnt/
+*.sha256

@@ -1,0 +1,10 @@
+[Unit]
+Description=Audible boot signal (3 beeps = ssh window open)
+After=usb-ncm.service sshd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/boot-beep.sh
+
+[Install]
+WantedBy=multi-user.target

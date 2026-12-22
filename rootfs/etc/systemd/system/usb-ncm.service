@@ -1,0 +1,11 @@
+[Unit]
+Description=USB NCM gadget for headless ssh
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/usb-ncm-setup.sh
+
+[Install]
+WantedBy=multi-user.target
