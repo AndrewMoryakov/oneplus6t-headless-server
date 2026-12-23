@@ -19,11 +19,12 @@ const PRIVATE: [&str; 3] = ["auth_status", "auth_check", "auth_change"];
 fn slow(method: &str) -> u64 {
     match method {
         "package_action" | "mirror_set" => 320,
+        "camera_shoot" => 230,
         "mirror_restore" => 200,
         "service_action" | "app_save" | "app_action" | "app_remove" => 100,
         "run_command" => 75,
         "wifi_connect" | "ssh_info" => 70,
-        "packages" | "logs" | "ssh_apply" | "ssh_key_remove" | "port_open" | "port_close" => 60,
+        "camera_photo" | "packages" | "logs" | "ssh_apply" | "ssh_key_remove" | "port_open" | "port_close" => 60,
         "wifi_scan" | "find_phone" | "mirror_test" | "battery_history" | "apps" => 40,
         _ => 25,
     }

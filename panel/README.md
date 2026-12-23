@@ -11,6 +11,9 @@ screen.
 - **Battery**: charge and power over hours or days from the phone's own
   records, time left when there is enough to judge by, the level at which the
   phone powers itself off
+- **Camera**: take a photo with a program you put on the phone yourself,
+  `/opt/phone-camera/photo.sh`. It saves one JPEG into `photos/` beside it and ends
+  with a line `photo FILE` or `error: REASON`. None is included here
 - **Network**: interfaces, Wi-Fi scan, join and forget, listening ports
 - **SSH**: sign-in settings, authorized keys, who is connected, sign-in history,
   the phone user's password

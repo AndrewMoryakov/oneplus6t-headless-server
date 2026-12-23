@@ -141,6 +141,7 @@ td.num, th.num { text-align: right; white-space: nowrap; }
 td.actions { white-space: nowrap; text-align: right; }
 td.actions button { margin-left: 4px; }
 tbody tr:hover { background: var(--raised); }
+.photo { display: block; max-width: 100%; max-height: 78vh; margin: 0 auto; border-radius: 10px; }
 .tag { font-size: 11.5px; border: 1px solid var(--line); border-radius: 99px; padding: 0 8px; color: var(--muted); white-space: nowrap; }
 
 .log { max-height: calc(100vh - 290px); min-height: 320px; overflow: auto; }

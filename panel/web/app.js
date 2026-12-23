@@ -177,6 +177,7 @@ function describe(method, p) {
     case 'app_save': return T(`Программа «${p.name}» будет запускаться на телефоне сама${p.as_root ? ', с правами root' : ''}`, `The program “${p.name}” will run on the phone by itself${p.as_root ? ', as root' : ''}`);
     case 'app_remove': return T(`Удалить программу «${p.name}»`, `Remove the program “${p.name}”`);
     case 'port_open': return T('В файрволе есть чужие временные правила, перезагрузка правил их уберёт', 'The firewall holds rules added by another program; reloading drops them');
+    case 'camera_delete': return T(`Удалить снимок ${p.name}`, `Delete the photo ${p.name}`);
     case 'mirror_set': return T('Брать пакеты с ', 'Take packages from ') + p.base;
     case 'mirror_restore': return T('Вернуть исходный список репозиториев', 'Restore the original repository list');
     case 'kernel_set':
@@ -366,7 +367,7 @@ function xray() {
     set(soc, 'soc', zone(m, /^cluster/), T('Процессор', 'Processor'));
     set(gpu, 'gpu', zone(m, /^gpu/), `GPU ${Math.round(m.gpu.freq / 1e6)} MHz`);
     set(dsp, 'dsp', zone(m, /^q6/), T('Сигнальные процессоры', 'Signal processors') + '\n' + m.remoteproc.map(r => r[0] + ': ' + r[1]).join('\n'));
-    set(camera, 'camera', zone(m, /^camera/), T('Камера (не используется)', 'Camera (unused)'));
+    set(camera, 'camera', zone(m, /^camera/), T('Камера', 'Camera'));
     set(radio, 'radio', zone(m, /^wlan|^modem/), m.wifi ? `${m.wifi.ssid}\n${T('сигнал', 'signal')} ${m.wifi.signal}/100` : T('Wi-Fi не подключён', 'Wi-Fi not connected'));
     radioSub.textContent = m.wifi ? m.wifi.signal + ' %' : T('нет', 'off');
     const used = 1 - m.mem.available / m.mem.total;
@@ -1272,11 +1273,74 @@ PAGES.apps = root => {
   load();
 };
 
+PAGES.camera = root => {
+  const view = h('div'), list = h('div', loading());
+  const shoot = h('button.primary', { onclick: () => take() }, T('Снять', 'Take a photo'));
+  const reason = e => ({
+    'a picture is being taken already': T('Телефон уже снимает, подождите', 'The phone is already taking a picture'),
+    'the camera program is not installed': T('На телефоне нет программы съёмки', 'The phone has no camera program'),
+    'the camera gave no frames': T('Камера не отдала кадры. Попробуйте ещё раз; если повторится, перезагрузите телефон.', 'The camera gave no frames. Try again; if it repeats, reboot the phone.'),
+    'camera driver did not start': T('Драйвер камеры не запустился', 'The camera driver did not start'),
+    'processing failed': T('Кадры сняты, но обработка не удалась', 'The frames are there, but processing failed'),
+  }[e] || e);
+  let shown = null, opening = 0, gone = false;
+  const open = async name => {
+    const turn = ++opening;
+    fill(view, h('p.muted', T('Загружаю снимок…', 'Loading the photo…')));
+    try {
+      const { jpeg } = await call('camera_photo', { name });
+      if (gone || turn !== opening) return;
+      shown = name;
+      const save = h('button', { onclick: async () => {
+        const link = h('a', { href: URL.createObjectURL(new Blob([Uint8Array.from(atob(jpeg), c => c.charCodeAt(0))], { type: 'image/jpeg' })), download: name });
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+      } }, T('Скачать', 'Download'));
+      const remove = h('button.danger', { onclick: () => act('camera_delete', { name }, T('Снимок удалён', 'Photo deleted'), () => { shown = null; fill(view); return load(); }) }, T('Удалить', 'Delete'));
+      fill(view, h('img.photo', { src: 'data:image/jpeg;base64,' + jpeg, alt: T('Снимок ', 'Photo ') + name }), h('div.row', { style: 'margin-top:12px' }, h('span.muted.mono.grow', name), save, remove));
+    } catch (e) {
+      if (!gone && turn === opening) fill(view, h('p.bad-text', reason(e.message)));
+    }
+  };
+  const load = async newest => {
+    const c = await act('camera', {});
+    if (!c || gone) return;
+    shoot.disabled = !c.installed;
+    fill(list, !c.installed ? h('p.muted', reason('the camera program is not installed'))
+      : !c.photos.length ? h('p.muted', T('Снимков пока нет', 'No photos yet'))
+        : table([T('Снят', 'Taken'), T('Размер', 'Size'), ''], c.photos.map(p => h('tr', h('td', when(p.time)), h('td.muted', bytes(p.size)),
+          h('td.actions', h('button.small', { onclick: () => open(p.name) }, T('Показать', 'Show')))))));
+    const first = newest || (!shown && c.photos[0] && c.photos[0].name);
+    if (first) await open(first);
+  };
+  const take = async () => {
+    shoot.disabled = true;
+    const started = Date.now();
+    const count = () => { shoot.textContent = T('Снимаю… ', 'Taking… ') + Math.round((Date.now() - started) / 1000) + T(' с', ' s'); };
+    count();
+    const clock = setInterval(count, 1000);
+    try {
+      const r = await call('camera_shoot');
+      if (!gone) await load(r.name);
+    } catch (e) {
+      if (e.message !== 'cancelled') toast(reason(e.message), true);
+    }
+    clearInterval(clock);
+    shoot.textContent = T('Снять', 'Take a photo');
+    shoot.disabled = false;
+  };
+  fill(root, h('div.row.spread.pagehead', h('div', h('h1', T('Камера', 'Camera')), h('p.muted', T('Основная камера. Снимок занимает около минуты: телефон замеряет свет, снимает серию кадров и складывает их в один. В темноте держите его неподвижно. Нужны права админа.', 'The main camera. A photo takes about a minute: the phone meters the light, takes a burst and merges it into one picture. Keep it still in the dark. Needs administrator rights.'))), shoot),
+    h('div.stack', panel(null, view), panel(T('Снимки на телефоне', 'Photos on the phone'), list)));
+  load();
+  return { leave() { gone = true; } };
+};
+
 // -- navigation ---------------------------------------------------------------
 
 const ICONS = {
   overview: 'M4 4h7v7H4zM13 4h7v4h-7zM13 11h7v9h-7zM4 14h7v6H4z',
   hardware: 'M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4',
+  camera: 'M4 7h4l2-3h4l2 3h4v12H4zM12 9.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z',
   battery: 'M3 8h15v8H3zM21 11v2M6 11v2M9 11v2',
   apps: 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9',
   network: 'M2 9a15 15 0 0 1 20 0M5 13a10 10 0 0 1 14 0M8.5 16.5a5 5 0 0 1 7 0M12 20h.01',
@@ -1289,7 +1353,7 @@ const ICONS = {
   system: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2',
 };
 const NAMES = () => ({
-  overview: T('Обзор', 'Overview'), hardware: T('Железо', 'Hardware'), battery: T('Батарея', 'Battery'), network: T('Сеть', 'Network'), ssh: 'SSH', services: T('Службы', 'Services'), apps: T('Мои программы', 'My programs'),
+  overview: T('Обзор', 'Overview'), hardware: T('Железо', 'Hardware'), battery: T('Батарея', 'Battery'), camera: T('Камера', 'Camera'), network: T('Сеть', 'Network'), ssh: 'SSH', services: T('Службы', 'Services'), apps: T('Мои программы', 'My programs'),
   processes: T('Процессы', 'Processes'), logs: T('Журнал', 'Logs'), console: T('Консоль', 'Console'), kernel: T('Ядро', 'Kernel'), system: T('Система', 'System'),
 });
 

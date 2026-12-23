@@ -22,10 +22,10 @@ const SCRIPT: &str = include_str!("../../web/app.js");
 const STYLE: &str = include_str!("../../web/app.css");
 
 /// methods that only read; everything else is written to the log with its sender
-const READS: [&str; 21] = [
+const READS: [&str; 23] = [
     "metrics", "health", "info", "services", "unit_log", "processes", "logs", "network", "wifi_scan", "kernel",
     "sysctl", "system", "packages", "whoami", "ssh_info", "ssh_settings", "battery_history", "apps", "app_log",
-    "ports", "mirrors",
+    "ports", "mirrors", "camera", "camera_photo",
 ];
 /// the only parameters that may appear in the log: never a PIN, password or command
 const LOGGED: [&str; 23] = [

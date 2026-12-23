@@ -3,6 +3,7 @@
 //! ports. Started as `set-pin` it sets the panel's PIN from the terminal.
 mod apps;
 mod auth;
+mod camera;
 mod live;
 mod manage;
 mod mirror;
@@ -38,6 +39,8 @@ const METHODS: &[(&str, Method)] = &[
     ("app_action", apps::app_action), ("app_log", apps::app_log),
     ("ports", apps::ports), ("port_open", apps::port_open), ("port_close", apps::port_close),
     ("port_confirm", apps::port_confirm), ("port_revert", apps::port_revert),
+    ("camera", camera::camera), ("camera_shoot", camera::camera_shoot), ("camera_photo", camera::camera_photo),
+    ("camera_delete", camera::camera_delete),
     ("mirrors", mirror::mirrors), ("mirror_test", mirror::mirror_test), ("mirror_set", mirror::mirror_set),
     ("mirror_restore", mirror::mirror_restore),
 ];
