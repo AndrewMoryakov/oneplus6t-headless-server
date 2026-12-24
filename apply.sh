@@ -26,17 +26,18 @@ root=${root%/}
 
 die() { echo "apply.sh: $*" >&2; exit 1; }
 
-# Masking modem services on the wrong machine would break its networking.
+# Masking services on the wrong machine would break it.
 grep -qx 'device-oneplus-fajita' "$root/etc/apk/world" 2>/dev/null ||
     die "${root:-/} is not a postmarketOS OnePlus 6T system"
 
 files="usr/local/bin/usb-ncm-setup.sh usr/local/bin/boot-beep.sh
-etc/systemd/system/usb-ncm.service etc/systemd/system/boot-beep.service"
+etc/systemd/system/usb-ncm.service etc/systemd/system/boot-beep.service
+etc/nftables.d/02_mobile.nft"
 own_units="usb-ncm boot-beep"
 # rmtfs, tqftpserv and pd-mapper are what Wi-Fi needs, keep them on.
 system_units="sshd rmtfs tqftpserv pd-mapper"
-masked_units="ModemManager hexagonrpcd-adsp-rootpd hexagonrpcd-adsp-sensorspd
-hexagonrpcd-sdsp msm-modem-uim-selection q6voiced"
+masked_units="hexagonrpcd-adsp-rootpd hexagonrpcd-adsp-sensorspd hexagonrpcd-sdsp
+q6voiced"
 
 units=$root/etc/systemd/system
 wants=$units/multi-user.target.wants

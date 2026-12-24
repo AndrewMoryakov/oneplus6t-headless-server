@@ -1,0 +1,11 @@
+#!/usr/sbin/nft -f
+# Mobile data has other names here than wwan*: rmnet_ipa0 (the hardware) and qmapmux0.N, rmnet_dataN on top of it.
+# Without this the SSH rule further down would let the mobile network in.
+table inet filter {
+	chain input {
+		iifname { "rmnet*", "qmapmux*", "qmimux*" } drop comment "drop all connections on mobile data"
+	}
+	chain forward {
+		iifname { "rmnet*", "qmapmux*", "qmimux*" } drop comment "no forwarding from mobile data"
+	}
+}
