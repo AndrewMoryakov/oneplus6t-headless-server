@@ -1,4 +1,5 @@
-# systemd user unit. Copy to ~/.config/systemd/user/, then
+# systemd user unit. It runs ~/phone-panel/phone-panel with config.json beside it,
+# see "Keep it running" in README.md. Copy to ~/.config/systemd/user/, then
 #   systemctl --user enable --now phone-panel
 # Lingering (loginctl enable-linger) makes it start without a login.
 [Unit]

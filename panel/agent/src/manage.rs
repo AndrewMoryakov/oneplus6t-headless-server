@@ -492,14 +492,24 @@ pub fn set_autosuspend(params: &Value) -> R {
         confirmed(params, "suspend", "access")?;
         let _ = std::fs::remove_file(&path);
     } else {
-        for dir in [format!("{}/.cache", home()), format!("{}/.cache/sxmo", home())] {
-            if !std::path::Path::new(&dir).is_dir() {
-                std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
-                give_to_user(&dir);
+        // These folders are the user's, who could have put links in their place for root
+        // to follow: each step is taken inside the folder opened before it.
+        let fail = |e: std::io::Error| format!("{path}: {e}");
+        let mut folder = std::fs::File::open(home()).map_err(fail)?;
+        for name in [".cache", "sxmo"] {
+            let step = inside(&folder, name);
+            let made = std::fs::create_dir(&step).is_ok();
+            folder = open_folder(&step).map_err(fail)?;
+            if made {
+                give_to_user(&folder);
             }
         }
-        std::fs::OpenOptions::new().append(true).create(true).open(&path).map_err(|e| e.to_string())?;
-        give_to_user(&path);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(inside(&folder, "sxmo.nosuspend")) {
+            Ok(file) => give_to_user(&file),
+            // it is there already, and being there is all it is for
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(fail(e)),
+        }
     }
     done()
 }

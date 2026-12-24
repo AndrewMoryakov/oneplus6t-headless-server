@@ -1,6 +1,6 @@
 //! Keeps the connection up, collects history, holds sign-ins and the optional
 //! root session, and runs the background checks.
-use crate::channel::{lock, Channel};
+use crate::channel::{lock, refused_password, Channel};
 use crate::config::Config;
 use crate::watch::Watch;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -13,6 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const ADMIN_IDLE: u64 = 600;
 const SESSION_IDLE: Duration = Duration::from_secs(2 * 3600);
 const SESSION_MAX: Duration = Duration::from_secs(24 * 3600);
+/// wrong sudo passwords in a row before no more are tried, and for how long
+const SUDO_TRIES: u32 = 5;
+const SUDO_PAUSE: Duration = Duration::from_secs(600);
 /// signing in has its own requests, these cannot be asked for by name
 const PRIVATE: [&str; 3] = ["auth_status", "auth_check", "auth_change"];
 
@@ -35,6 +38,8 @@ struct State {
     user: Option<Arc<Channel>>,
     root: Option<Arc<Channel>>,
     root_used: Option<Instant>,
+    /// the sign-in that entered the sudo password: the rights are its alone
+    root_owner: String,
     error: Option<String>,
     history: VecDeque<Value>,
     sequence: u64,
@@ -51,6 +56,8 @@ pub struct Hub {
     pub config: Config,
     state: Mutex<State>,
     auth: Mutex<()>,
+    /// wrong sudo passwords in a row, and until when no more are tried
+    guesses: Mutex<(u32, Option<Instant>)>,
     watch: Mutex<Watch>,
 }
 
@@ -86,7 +93,7 @@ impl Hub {
     pub fn start(config: Config) -> Arc<Hub> {
         let watch = Mutex::new(Watch::new(config.notify.clone()));
         let state = State { error: Some("connecting".into()), ..Default::default() };
-        let hub = Arc::new(Hub { config, state: Mutex::new(state), auth: Mutex::new(()), watch });
+        let hub = Arc::new(Hub { config, state: Mutex::new(state), auth: Mutex::new(()), guesses: Default::default(), watch });
         let worker = hub.clone();
         std::thread::spawn(move || worker.run());
         hub
@@ -116,13 +123,7 @@ impl Hub {
         let mut sampled: Option<Instant> = None;
         let mut checked: Option<Instant> = None;
         loop {
-            {
-                let mut state = lock(&self.state);
-                let idle = state.root_used.is_none_or(|t| t.elapsed() > Duration::from_secs(ADMIN_IDLE));
-                if state.root.as_ref().is_some_and(|r| idle || !r.alive()) {
-                    state.root = None;
-                }
-            }
+            self.close_stale();
             let (watched, wanted, user, unknown) = {
                 let state = lock(&self.state);
                 (recent(state.watched), recent(state.wanted), state.user.clone(), state.info.is_null())
@@ -186,6 +187,23 @@ impl Hub {
         }
     }
 
+    /// Admin rights nobody should have any more: idle, broken, or their sign-in is over
+    /// (signed out, expired, another PIN).
+    fn close_stale(&self) {
+        // taken out under the state lock, closed after it
+        let _closed = {
+            let mut state = lock(&self.state);
+            let idle = state.root_used.is_none_or(|t| t.elapsed() > Duration::from_secs(ADMIN_IDLE));
+            let orphan = self.config.auth && !state.sessions.contains_key(&state.root_owner);
+            if state.root.as_ref().is_some_and(|r| idle || orphan || !r.alive()) { state.root.take() } else { None }
+        };
+    }
+
+    /// Without a PIN there are no sign-ins to tell apart.
+    fn owns(&self, state: &State, token: &str) -> bool {
+        !self.config.auth || state.root_owner == token
+    }
+
     fn admin_left(state: &State) -> u64 {
         match (&state.root, state.root_used) {
             (Some(root), Some(used)) if root.alive() => ADMIN_IDLE.saturating_sub(used.elapsed().as_secs()),
@@ -193,7 +211,7 @@ impl Hub {
         }
     }
 
-    pub fn state(&self, since: u64) -> Value {
+    pub fn state(&self, since: u64, token: &str) -> Value {
         let notify = lock(&self.watch).json();
         let mut state = lock(&self.state);
         state.watched = Some(Instant::now());
@@ -203,7 +221,7 @@ impl Hub {
             "error": state.error,
             "latency": state.latency,
             "target": state.user.as_ref().map(|u| u.target.name.clone()).unwrap_or_default(),
-            "admin": Hub::admin_left(&state),
+            "admin": if self.owns(&state, token) { Hub::admin_left(&state) } else { 0 },
             "info": state.info,
             "metrics": state.latest,
             "history": state.history.iter().filter(|h| h["n"].as_u64() > Some(since)).collect::<Vec<_>>(),
@@ -216,27 +234,57 @@ impl Hub {
         lock(&self.state).user.clone().filter(|u| u.alive()).ok_or_else(|| "the phone is not connected".into())
     }
 
-    fn root(&self) -> Option<Arc<Channel>> {
-        lock(&self.state).root.clone().filter(|r| r.alive())
+    fn root(&self, token: &str) -> Option<Arc<Channel>> {
+        let state = lock(&self.state);
+        state.root.clone().filter(|r| self.owns(&state, token) && r.alive())
     }
 
-    pub fn unlock(&self, password: &str) -> Result<(), String> {
-        let target = self.phone()?.target.clone();
-        self.lock_admin();
+    pub fn unlock(&self, password: &str, token: &str) -> Result<(), String> {
         if password.contains(['\n', '\r']) {
             return Err("sudo did not accept the password".into());
         }
+        // held for the whole attempt, so that requests side by side cannot get past the count
+        let mut guesses = lock(&self.guesses);
+        if let Some(left) = guesses.1.and_then(|until| until.checked_duration_since(Instant::now())) {
+            return Err(format!("too many wrong sudo passwords, try again in {} min", left.as_secs() / 60 + 1));
+        }
+        let target = self.phone()?.target.clone();
+        // rights that are open stay open until a new password has been accepted
         let channel = Channel::open(&self.config, &target, Some(password)).map_err(|e| {
             eprintln!("root session: {e}");
+            // a phone that did not answer says nothing about the password
+            if !refused_password(&e) {
+                return "could not open a root session, the panel's log says why".to_string();
+            }
+            guesses.0 += 1;
+            if guesses.0 >= SUDO_TRIES {
+                *guesses = (0, Some(Instant::now() + SUDO_PAUSE));
+            }
             "sudo did not accept the password".to_string()
         })?;
+        guesses.0 = 0;
         if channel.call("whoami", &json!({}), 25)?["root"] != true {
             return Err("could not get root".into());
         }
-        let mut state = lock(&self.state);
-        state.root = Some(Arc::new(channel));
-        state.root_used = Some(Instant::now());
+        // whoever had the rights loses them; a call still running there finishes first
+        let _previous = {
+            let mut state = lock(&self.state);
+            state.root_owner = token.to_string();
+            state.root_used = Some(Instant::now());
+            state.root.replace(Arc::new(channel))
+        };
         Ok(())
+    }
+
+    /// The Lock button and signing out close the rights only if they are the caller's.
+    pub fn lock_session(&self, token: &str) {
+        let root = {
+            let mut state = lock(&self.state);
+            if self.owns(&state, token) { state.root.take() } else { None }
+        };
+        if let Some(root) = root {
+            root.close();
+        }
     }
 
     pub fn lock_admin(&self) {
@@ -292,7 +340,7 @@ impl Hub {
 
     pub fn sign_out(&self, token: &str) {
         lock(&self.state).sessions.remove(token);
-        self.lock_admin();
+        self.lock_session(token);
     }
 
     pub fn change_pin(&self, old: &str, new: &str, token: &str) -> Result<Value, String> {
@@ -324,11 +372,11 @@ impl Hub {
             .map_err(|e| format!("a new sign-in to the phone failed ({e}), the previous settings will return on their own"))
     }
 
-    pub fn call(&self, method: &str, params: &Value) -> Result<Value, String> {
+    pub fn call(&self, method: &str, params: &Value, token: &str) -> Result<Value, String> {
         if PRIVATE.contains(&method) {
             return Err("unknown method".into());
         }
-        let root = self.root();
+        let root = self.root(token);
         let needs_proof = method == "ssh_confirm" || method == "port_confirm";
         if (needs_proof || method == "run_command") && root.is_none() {
             return Err("needs-root".into());
@@ -346,11 +394,20 @@ impl Hub {
         };
         let (channel, is_root) = match root {
             Some(root) if as_root => (root, true),
-            _ => (user, false),
+            _ => (user.clone(), false),
         };
-        let result = channel.call(method, params, slow(method))?;
-        if is_root {
-            lock(&self.state).root_used = Some(Instant::now());
+        let reads = crate::READS.contains(&method);
+        let result = match channel.call(method, params, slow(method)) {
+            // the rights were closed under a read: the ordinary session answers it
+            Err(_) if is_root && reads && !channel.alive() => user.call(method, params, slow(method)),
+            answer => answer,
+        }?;
+        // reading does not count, or an open page would keep the rights for ever
+        if is_root && !reads {
+            let mut state = lock(&self.state);
+            if self.owns(&state, token) {
+                state.root_used = Some(Instant::now());
+            }
         }
         Ok(result)
     }
@@ -377,5 +434,90 @@ mod tests {
         assert_eq!((p["mem"].as_f64(), p["temp"].as_f64(), p["rx"].as_f64()), (Some(75.0), Some(41.0), Some(5.0)));
         assert_eq!((p["n"].as_u64(), p["wifi"].as_i64()), (Some(7), Some(0)));
         assert_eq!(point(&json!({}), 1)["temp"], Value::Null);
+    }
+
+    /// Stands in for ssh and the phone behind it, and answers whether it runs as root.
+    const PHONE: &str = r#"#!/bin/sh
+for command; do :; done
+root=false
+case $command in sudo*)
+    read -r password
+    case $password in
+        right) root=true ;;
+        mute) echo "ssh: connect to host phone port 22: No route to host" >&2; exit 255 ;;
+        *) echo "sudo: Authentication failed, try again." >&2; exec sleep 5 ;;
+    esac ;;
+esac
+echo HAVE
+echo '{"ready":true}'
+while read -r line; do
+    id=${line#*'"id":'}
+    case $root$line in true*'"logs"'*) sleep 1 ;; esac
+    echo "{\"id\":${id%%,*},\"ok\":true,\"result\":{\"root\":$root}}"
+done
+"#;
+
+    #[test]
+    fn admin_rights_belong_to_one_sign_in() {
+        let ssh = std::env::temp_dir().join(format!("pp-ssh-{}", std::process::id()));
+        // written by another process, so that no test running alongside holds it open for writing
+        let mut writer = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$0\" && chmod 700 \"$0\""])
+            .arg(&ssh)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut writer.stdin.take().unwrap(), PHONE.as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success());
+        let config = Config::parse(&json!({"targets": [{"host": "phone"}], "ssh": ssh}), ".".into()).unwrap();
+        let watch = Mutex::new(Watch::new(config.notify.clone()));
+        let hub = Hub { config, state: Default::default(), auth: Default::default(), guesses: Default::default(), watch };
+        let user = Channel::open(&hub.config, &hub.config.targets[0], None).unwrap();
+        lock(&hub.state).user = Some(Arc::new(user));
+        for token in ["a", "b"] {
+            lock(&hub.state).sessions.insert(token.into(), (Instant::now(), Instant::now()));
+        }
+        let root = |method: &str, token: &str| hub.call(method, &json!({}), token).unwrap()["root"] == true;
+
+        hub.unlock("right", "a").unwrap();
+        assert!(root("services", "a") && !root("services", "b"));
+        assert!(hub.state(0, "a")["admin"].as_u64() > Some(0) && hub.state(0, "b")["admin"] == 0);
+        // reading leaves the idle count alone, a change starts it again
+        let used = lock(&hub.state).root_used;
+        assert!(root("services", "a"));
+        assert_eq!(lock(&hub.state).root_used, used);
+        assert!(root("service_action", "a"));
+        assert!(lock(&hub.state).root_used > used);
+
+        // another sign-in's mistakes and its Lock button leave the rights alone
+        for _ in 0..4 {
+            assert!(hub.unlock("wrong", "b").unwrap_err().starts_with("sudo did not"));
+        }
+        assert!(hub.unlock("mute", "b").unwrap_err().starts_with("could not open"));
+        hub.lock_session("b");
+        assert!(root("services", "a"));
+        // the fifth wrong one in a row, and then even the right one is not tried
+        assert!(hub.unlock("wrong", "b").is_err());
+        assert!(hub.unlock("right", "b").unwrap_err().starts_with("too many wrong"));
+        assert!(root("services", "a"));
+
+        // rights closed in the middle of a read: the ordinary session answers
+        std::thread::scope(|scope| {
+            let reading = scope.spawn(|| root("logs", "a"));
+            std::thread::sleep(Duration::from_millis(300));
+            hub.sign_out("a");
+            assert!(!reading.join().unwrap());
+        });
+        assert!(lock(&hub.state).root.is_none());
+
+        // a sign-in that is gone, after another PIN for one, takes its rights with it
+        lock(&hub.guesses).1 = None;
+        hub.unlock("right", "b").unwrap();
+        hub.close_stale();
+        assert!(lock(&hub.state).root.is_some());
+        lock(&hub.state).sessions.remove("b");
+        hub.close_stale();
+        assert!(lock(&hub.state).root.is_none());
+        let _ = std::fs::remove_file(&ssh);
     }
 }

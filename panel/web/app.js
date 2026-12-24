@@ -138,7 +138,10 @@ async function unlock() {
     tick();
     return true;
   } catch (e) {
-    toast(e.message.includes('password') ? T('Телефон не принял пароль', 'The phone did not accept the password') : e.message, true);
+    const wait = /^too many wrong sudo passwords.*?(\d+) min$/.exec(e.message);
+    toast(wait ? T(`Слишком много неверных паролей. Следующая попытка через ${wait[1]} мин`, `Too many wrong passwords. The next try is possible in ${wait[1]} min`)
+      : e.message.startsWith('could not open a root session') ? T('Не удалось открыть сеанс root, причина в журнале панели', 'Could not open a root session, the panel’s log says why')
+      : e.message.includes('password') ? T('Телефон не принял пароль', 'The phone did not accept the password') : e.message, true);
     return false;
   }
 }

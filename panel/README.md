@@ -96,6 +96,25 @@ the phone:
 ssh -t user@172.16.42.1 .config/phone-panel/set-pin
 ```
 
+## Keep it running
+
+`phone-panel.service` expects the program and its config in `~/phone-panel/`.
+From this folder, after building and after `config.json` is written:
+
+```sh
+mkdir -p ~/phone-panel ~/.config/systemd/user
+install -m 755 target/x86_64-unknown-linux-musl/release/phone-panel ~/phone-panel/
+install -m 600 config.json ~/phone-panel/
+cp phone-panel.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now phone-panel
+loginctl enable-linger      # start without a login
+```
+
+Stop a panel started by hand first, the port can be served only once. A
+`first-pin` file, if there is one, belongs in `~/phone-panel/` too. After a new
+build, repeat the first `install` and run `systemctl --user restart phone-panel`.
+
 ## The PIN and the lock
 
 The page asks for a PIN of exactly 8 characters, of any kind.
@@ -147,8 +166,6 @@ in `names`. The panel speaks plain HTTP, and the PIN and the phone's sudo
 password pass through it, so listen only on a VPN address (WireGuard, for
 example) or behind a proxy that adds TLS.
 
-`phone-panel.service` is a systemd user unit that keeps it running.
-
 ## What guards the phone
 
 The screen is dead, so losing the network means pressing buttons or reflashing.
@@ -159,6 +176,14 @@ The screen is dead, so losing the network means pressing buttons or reflashing.
   sessions, the password) and the console always ask for it. Wi-Fi (join,
   forget, off) and the auto-suspend switch need only the PIN, because the phone
   lets its own user do those.
+- The admin rights belong to the sign-in that typed the password, in practice
+  one browser tab. Only changes count against the 10 idle minutes: a page that
+  stays open and reads does not keep the rights. Another sign-in is asked for
+  the password itself and, once it is accepted, takes them over. Signing out or
+  "lock" closes your own; a locked panel closes them for everyone. With `auth`
+  set to `none` there are no sign-ins and the rights are simply the panel's.
+- After 5 wrong sudo passwords in a row the panel tries no more for 10 minutes.
+  Restarting the panel forgets the count.
 - A change to the SSH settings or an opened port is applied and then undone by
   the phone itself after 90 seconds, or at the next boot, unless you press
   "Keep". Pressing it first makes the panel sign in over a new connection.
@@ -203,6 +228,12 @@ and not yet over USB:
 
 Known not to work: with the screen off, the kernel refused a new value for the
 screen backlight.
+
+Tried on the phone since: a wrong and the right sudo password, reading that does
+not renew the admin rights, adding and removing a key as root. Only in tests, with
+a stand-in for the phone: the admin rights staying with one sign-in and the pause
+after wrong sudo passwords. Not tried: undoing a change that failed to apply, and
+restarting a kept program after a clean exit.
 
 Not tested: USB, anything across a real reboot, reboot and power off, a program
 run as root or on a calendar time actually firing, joining or forgetting a Wi-Fi

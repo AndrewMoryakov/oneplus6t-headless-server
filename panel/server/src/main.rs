@@ -22,6 +22,7 @@ const SCRIPT: &str = include_str!("../../web/app.js");
 const STYLE: &str = include_str!("../../web/app.css");
 
 /// methods that only read; everything else is written to the log with its sender
+/// and, over the root session, keeps the admin rights open
 const READS: [&str; 24] = [
     "metrics", "health", "info", "services", "unit_log", "processes", "logs", "network", "wifi_scan", "kernel",
     "sysctl", "system", "packages", "whoami", "ssh_info", "ssh_settings", "battery_history", "apps", "app_log",
@@ -109,7 +110,7 @@ impl Panel {
                     return refuse(401, "sign in first");
                 }
                 let since = query.split_once("since=").and_then(|q| q.1.parse().ok()).unwrap_or(0);
-                let mut state = self.hub.state(since);
+                let mut state = self.hub.state(since, self.token(request));
                 state["auth"] = json!(self.hub.config.auth);
                 json_reply(200, state)
             }
@@ -186,7 +187,7 @@ impl Panel {
                     p @ Value::Object(_) => p.clone(),
                     _ => return Err("bad request".into()),
                 };
-                let result = self.hub.call(method, &params)?;
+                let result = self.hub.call(method, &params, self.token(request))?;
                 if !READS.contains(&method) {
                     let shown: Map<String, Value> = params.as_object().into_iter().flatten()
                         .filter(|(k, _)| LOGGED.contains(&k.as_str()))
@@ -198,7 +199,7 @@ impl Panel {
                 Ok(json_reply(200, json!({"result": result})))
             }
             "/api/unlock" => {
-                if let Err(e) = self.hub.unlock(&text("password")) {
+                if let Err(e) = self.hub.unlock(&text("password"), self.token(request)) {
                     self.note(request, "admin refused");
                     return Err(e);
                 }
@@ -206,7 +207,7 @@ impl Panel {
                 done()
             }
             "/api/lock" => {
-                self.hub.lock_admin();
+                self.hub.lock_session(self.token(request));
                 done()
             }
             _ => Ok(refuse(404, "not found")),

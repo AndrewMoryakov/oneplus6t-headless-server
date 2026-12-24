@@ -2,7 +2,9 @@
 use regex_lite::Regex;
 use serde_json::Value;
 use std::ffi::{CStr, CString};
+use std::fs::File;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -221,25 +223,56 @@ pub fn private_write(path: &str, content: &[u8]) -> R<()> {
 }
 
 pub fn write_mode(path: &str, content: &[u8], mode: u32) -> R<()> {
+    replace(path, content, mode, false)
+}
+
+/// A private file below the user's home: written by root, it is the user's from the start.
+pub fn user_write(path: &str, content: &[u8]) -> R<()> {
+    replace(path, content, 0o600, true)
+}
+
+/// A folder held open, to work inside it. As root a link in its place is refused: below
+/// the user's home the user could have put it there, leading anywhere.
+pub fn open_folder(path: impl AsRef<Path>) -> std::io::Result<File> {
+    let strict = if is_root() { libc::O_NOFOLLOW } else { 0 };
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | strict).open(path)
+}
+
+/// A name in an open folder, wherever the folder's own name leads by now.
+pub fn inside(folder: &File, name: &str) -> String {
+    format!("/proc/self/fd/{}/{name}", folder.as_raw_fd())
+}
+
+fn replace(path: &str, content: &[u8], mode: u32, for_user: bool) -> R<()> {
     let fail = |e: std::io::Error| format!("{path}: {e}");
-    if let Some(parent) = Path::new(path).parent() {
-        if !parent.is_dir() {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(fail)?;
-        }
+    let (Some(parent), Some(name)) = (Path::new(path).parent(), Path::new(path).file_name().and_then(|n| n.to_str())) else {
+        return Err(format!("{path}: not a file name"));
+    };
+    if !parent.is_dir() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(fail)?;
     }
-    let fresh = format!("{path}.new");
+    let folder = open_folder(parent).map_err(|e| {
+        if parent.is_symlink() { format!("{path}: its folder is a link, nothing was written") } else { fail(e) }
+    })?;
+    let target = inside(&folder, name);
+    let fresh = format!("{target}.new");
+    // whatever was left or planted under this name goes, and only a new file will do
+    let _ = std::fs::remove_file(&fresh);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(mode)
         .open(&fresh)
         .map_err(fail)?;
     // open() cuts the mode by the umask, so set it again
     file.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(fail)?;
+    if for_user {
+        give_to_user(&file);
+    }
     file.write_all(content).map_err(fail)?;
     file.sync_all().map_err(fail)?;
-    std::fs::rename(&fresh, path).map_err(fail)
+    std::fs::rename(&fresh, &target).map_err(fail)
 }
 
 /// Write a root file, or remove it when there is nothing to write.
@@ -253,11 +286,10 @@ pub fn put(path: &str, content: Option<&str>) -> R<()> {
     }
 }
 
-pub fn give_to_user(path: &str) {
+/// Hand what root has made to the user: by the open file, never by its name.
+pub fn give_to_user(file: &File) {
     if is_root() {
-        if let Ok(p) = CString::new(path) {
-            unsafe { libc::chown(p.as_ptr(), ACCOUNT.uid, ACCOUNT.gid) };
-        }
+        unsafe { libc::fchown(file.as_raw_fd(), ACCOUNT.uid, ACCOUNT.gid) };
     }
 }
 
@@ -304,5 +336,18 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         let _ = std::fs::remove_file(&path);
         assert_eq!(mode, 0o644);
+    }
+
+    #[test]
+    fn a_planted_link_is_not_written_through() {
+        let dir = std::env::temp_dir().join(format!("pp-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, victim) = (dir.join("file"), dir.join("victim"));
+        std::fs::write(&victim, "untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("file.new")).unwrap();
+        user_write(file.to_str().unwrap(), b"new").unwrap();
+        let found = (text(&victim), text(&file), file.is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, ("untouched".into(), "new".into(), false));
     }
 }

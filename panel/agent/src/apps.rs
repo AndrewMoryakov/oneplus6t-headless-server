@@ -96,7 +96,7 @@ impl App {
     pub fn service_text(&self, user: &str, home: &str) -> String {
         let who = if self.as_root { "WorkingDirectory=/root\n".to_string() } else { format!("User={user}\nWorkingDirectory={home}\n") };
         let (kind, tail) = match self.schedule {
-            None => ("Type=simple\nRestart=on-failure\nRestartSec=10\n", "\n[Install]\nWantedBy=multi-user.target\n"),
+            None => ("Type=simple\nRestart=always\nRestartSec=10\n", "\n[Install]\nWantedBy=multi-user.target\n"),
             Some(_) => ("Type=oneshot\n", ""),
         };
         format!(
@@ -495,6 +495,13 @@ mod tests {
         let rules = accept_rules(text);
         assert_eq!(rules.len(), 2);
         assert!(rules.iter().all(|r| r["ours"] == false));
+    }
+
+    #[test]
+    fn a_kept_program_is_started_again_however_it_ends() {
+        let app = App::parse(&json!({"name": "web", "command": "true", "kind": "service"})).unwrap();
+        let service = app.service_text("user", "/home/user");
+        assert!(service.contains("Restart=always") && service.contains("WantedBy"));
     }
 
     #[test]

@@ -6,6 +6,8 @@ use base64::{engine::general_purpose::STANDARD, engine::general_purpose::STANDAR
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 
 // sshd keeps the first value it reads, so this file sorts before the others
 const DROPIN: &str = "/etc/ssh/sshd_config.d/10-phone-panel.conf";
@@ -276,11 +278,25 @@ pub fn ssh_info(_: &Value) -> R {
     Ok(json!({"user": ACCOUNT.name, "keys": keys, "sessions": live, "sign_ins": sign_ins()?}))
 }
 
+/// What is in the file now, to be written back. A link is followed neither here nor in
+/// place of ~/.ssh: root would copy what it points at into a file of the user's.
+fn kept_keys() -> R<String> {
+    let mut bytes = Vec::new();
+    let read = open_folder(format!("{}/.ssh", home())).and_then(|folder| {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).custom_flags(libc::O_NOFOLLOW).open(inside(&folder, "authorized_keys"))?.read_to_end(&mut bytes)
+    });
+    match read {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{}: not read, it or its folder may be a link ({e})", authorized_path()))
+        }
+        _ => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+    }
+}
+
 fn write_authorized(lines: &[&str]) -> R<()> {
     let content: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    private_write(&authorized_path(), content.as_bytes())?;
-    give_to_user(&authorized_path());
-    Ok(())
+    user_write(&authorized_path(), content.as_bytes())
 }
 
 /// One public key line as pasted, or why it is not one.
@@ -305,7 +321,7 @@ pub fn ssh_key_add(params: &Value) -> R {
         return Err("this key is already there".into());
     }
     confirmed(params, &id, "careful")?;
-    let old = text(authorized_path());
+    let old = kept_keys()?;
     let mut lines: Vec<&str> = old.lines().collect();
     lines.push(&line);
     write_authorized(&lines)?;
@@ -323,7 +339,7 @@ pub fn ssh_key_remove(params: &Value) -> R {
         return Err("that is the key the panel itself signs in with".into());
     }
     confirmed(params, &wanted, "careful")?;
-    let old = text(authorized_path());
+    let old = kept_keys()?;
     let lines: Vec<&str> = old.lines().filter(|l| parse_key(l).map(|k| k.id != wanted).unwrap_or(true)).collect();
     write_authorized(&lines)?;
     done()

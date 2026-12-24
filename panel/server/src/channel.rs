@@ -54,8 +54,9 @@ fn last(errors: &Mutex<VecDeque<String>>) -> String {
     held.iter().skip(skip).cloned().collect::<Vec<_>>().join(" ")
 }
 
-fn refused_password(text: &str) -> bool {
-    text.contains("uthentication failed") || text.contains("incorrect")
+/// What sudo-rs and sudo say to a wrong password.
+pub fn refused_password(text: &str) -> bool {
+    text.contains("uthentication failed") || text.contains("incorrect") || text.contains("Sorry, try again")
 }
 
 impl Channel {

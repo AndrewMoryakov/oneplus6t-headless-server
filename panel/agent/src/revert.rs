@@ -99,6 +99,9 @@ impl Change {
 
     /// Forget the pending change after it failed to apply.
     pub fn abandon(&self) {
+        // the timer first: it would still run, find no kept copy and delete the file. It may
+        // not exist, when arming failed early.
+        let _ = run(&["systemctl", "stop", &format!("{}.timer", self.timer)], 30);
         let _ = put(&self.pending_path(), None);
         let _ = put(&self.previous_path(), None);
     }
