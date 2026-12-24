@@ -1,0 +1,17 @@
+[Unit]
+Description=Apply the chosen power mode
+# after the settings the panel keeps over a restart: balanced means those
+After=systemd-tmpfiles-setup.service systemd-sysctl.service
+# plugging a charger in gives several events at once
+StartLimitIntervalSec=0
+# measure.sh holds the mode still while it measures
+ConditionPathExists=!/run/phone-mode/hold
+
+[Service]
+Type=oneshot
+# the charger knows what it can give only a moment after it is plugged in
+ExecStartPre=/bin/sleep 3
+ExecStart=/usr/local/bin/phone-mode apply
+
+[Install]
+WantedBy=multi-user.target

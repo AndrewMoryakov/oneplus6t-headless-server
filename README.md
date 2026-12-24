@@ -26,10 +26,11 @@ another device over SSH.
 
 ## Keys and self-restart
 
-Two programs for the phone itself, installed by hand, `apply.sh` does not touch
+Three programs for the phone itself, installed by hand, `apply.sh` does not touch
 them:
 
 - [`buttons/`](buttons/): camera and volume on the phone's keys, with sounds
+- [`mode/`](mode/): three power modes: economical, balanced, performance
 - [`guard/`](guard/): restarts the phone when its disk or its radio hangs
 
 ## Prepare the image
@@ -115,6 +116,12 @@ nothing and prints what differs.
   clock scaling of the storage deadlocks with its exception handler.
   `rootfs/etc/tmpfiles.d/50-ufs-no-clock-scaling.conf` switches the scaling off,
   the script installs it.
+- **A kernel upgrade writes the boot partition by itself.** The device package
+  sets `deviceinfo_flash_kernel_on_update="true"`, and modules built for the old
+  kernel are gone after it. With a dead screen the way back is fastboot. I keep
+  the kernel where it is: `deviceinfo_flash_kernel_on_update="false"` in
+  `/etc/deviceinfo`, and the installed version in `/etc/apk/world`, as in
+  `linux-postmarketos-qcom-sdm845=7.1_rc1-r0`. The script does not do this.
 - **`ath10k` errors with code -108.** I saw them after stopping the modem. The
   chip was fine.
 - **The phone vanishes about 2.5 minutes after boot.** That is sxmo

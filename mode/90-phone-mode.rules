@@ -1,0 +1,5 @@
+# Performance depends on the charger: apply the choice again when a supply changes, or the graphics chip or Wi-Fi appears late
+# "start", not "restart": a stream of events must not keep putting the apply off
+ACTION=="change", SUBSYSTEM=="power_supply", RUN+="/usr/bin/systemctl --no-block start phone-mode.service"
+ACTION=="add", SUBSYSTEM=="devfreq", RUN+="/usr/bin/systemctl --no-block start phone-mode.service"
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="wlan0", RUN+="/usr/bin/systemctl --no-block start phone-mode.service"
