@@ -22,6 +22,10 @@ It also makes one mild repair, being without a network never restarts the phone:
   radio, see above. Nothing is done while a computer is connected by cable or
   a picture is being taken. It asks `nmcli` and `busybox ip` and `ping`.
 
+A sleep of the phone starts the counting for the radio anew, so that the moment
+the network needs after a wake is not held against it. A phone that is woken only
+for about a minute at a time is therefore never restarted for its radio.
+
 It does nothing for the first 5 minutes after the start (disk) or 10 (radio), when
 the owner switched Wi-Fi off, or, for the radio, while a computer is connected by
 cable. A restart because of the radio waits for a picture being taken.

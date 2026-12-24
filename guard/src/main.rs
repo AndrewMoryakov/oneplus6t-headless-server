@@ -7,6 +7,9 @@
 //! for the disk. A dead radio first gets switched off and on, then an orderly restart, at most twice in a row.
 //! A radio that works on a phone without a network (a known Wi-Fi network is in sight and wlan0 is not on it, or the gateway
 //! that answered before has stopped) for ten minutes: Wi-Fi off and on, again only after half an hour. Only if Wi-Fi then stays off is it a dead radio.
+//! After a sleep the radio's counts start anew: the network takes a moment to come back, and a phone that wakes only for a
+//! minute at a time must not be restarted for that. The waits here stand still while the phone sleeps; only the age of the
+//! repair mark, a file's time, runs on.
 //! The main thread never touches the disk and starts no programs, everything that can get stuck runs beside it.
 //! Messages go to the kernel's log. With --report nothing is restarted. For tests GUARD_ROOT is put before /sys, /proc,
 //! /dev and /run, GUARD_STATE is the directory of the probe, GUARD_FAST divides all times, GUARD_PATH finds programs.
@@ -160,6 +163,13 @@ fn lost(answered: &mut String) -> bool {
         None => false,
     }
 }
+/// Whether the phone has slept since the last look: the kernel counts its sleeps
+fn woke(seen: &mut Option<String>) -> bool {
+    let now = read("/sys/power/suspend_stats/success");
+    let slept = now != *seen;
+    *seen = now;
+    slept
+}
 fn radio_watch() {
     let counter = format!("{}/restarts", setup().state);
     let mut restarts: u32 = std::fs::read_to_string(&counter).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
@@ -167,6 +177,8 @@ fn radio_watch() {
     let (mut repaired, mut given_up) = (false, false);
     // for the network: since when there has been none, when Wi-Fi was last switched for that, the gateway that answered
     let (mut gone, mut switched, mut answered) = (None::<Instant>, None::<Instant>, String::new());
+    let mut sleeps = None;
+    woke(&mut sleeps);
     // the radio comes up some time after the start, and whoever has to stop this program gets time to do so
     std::thread::sleep(secs(30));
     if marked() { say("radio: Wi-Fi was left off by the last repair, switching it on"); wifi_on() }
@@ -174,6 +186,7 @@ fn radio_watch() {
     loop {
         std::thread::sleep(secs(60));
         if marked() { wifi_on() }
+        if woke(&mut sleeps) { (bad, repaired, gone, heard) = (0, false, None, Instant::now()); continue }
         let p = read("/sys/class/net/wlan0/statistics/rx_packets").unwrap_or_default();
         if p != packets && read("/sys/class/net/wlan0/carrier").as_deref() == Some("1") { heard = Instant::now() }
         packets = p;
@@ -237,5 +250,37 @@ fn main() {
         let late = WRITING.load(SeqCst) && now().saturating_sub(DISK_OK.load(SeqCst)) > secs(60 + 180).as_millis() as u64;
         if late && !told { told = true; panic_now("the disk has not finished a write for three minutes") }
         if !late && told { told = false; say("the disk works again") }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A phone without wlan0 is a dead radio. Waking between the looks it is left alone, awake it is repaired: the second half
+    /// shows that the first one could have failed. Only reports, nothing is run. Times are a thousand times shorter.
+    #[test]
+    fn a_phone_that_keeps_waking_is_not_judged() {
+        let root = std::env::temp_dir().join(format!("guard-sleep-{}", std::process::id()));
+        for d in ["dev", "state", "sys/power/suspend_stats"] { std::fs::create_dir_all(root.join(d)).unwrap() }
+        let (log, count) = (root.join("dev/kmsg"), root.join("sys/power/suspend_stats/success"));
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(&count, "0\n").unwrap();
+        let path = root.to_str().unwrap().to_owned();
+        assert!(SETUP.set(Setup { state: format!("{path}/state"), root: path, fast: 1000, report: true, start: Instant::now() }).is_ok());
+        let sleeping = std::sync::Arc::new(AtomicBool::new(true));
+        let (flag, file) = (sleeping.clone(), count.clone());
+        std::thread::spawn(move || for n in 1.. {
+            if flag.load(SeqCst) { let new = file.with_extension("new"); std::fs::write(&new, format!("{n}\n")).unwrap(); std::fs::rename(new, &file).unwrap(); }
+            std::thread::sleep(Duration::from_millis(5));
+        });
+        std::thread::spawn(radio_watch);
+        let said = || std::fs::read_to_string(&log).unwrap();
+        std::thread::sleep(Duration::from_millis(2000)); // 0.6 s of start, then more than twenty looks
+        assert_eq!(said(), "");
+        sleeping.store(false, SeqCst);
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(said().contains("switching Wi-Fi off and on"), "{}", said());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -74,6 +74,11 @@ pub fn all(s: Style) -> Vec<(String, Vec<u8>)> {
         ("close".into(), Sound::new(0.65).blow(0.0, 1174.7 / s.slide, 1174.7, 0.18, p, air, 0.1).blow(0.10, 1174.7, 784.0, 0.22, p * 1.5, air, 0.15).wav()),
         // the shot: two quick puffs, the shutter of a camera made of air
         ("shutter".into(), Sound::new(0.36).blow(0.0, 1900.0, 1050.0, 0.42, 0.009, air.max(0.6), 0.0).blow(0.065, 1250.0, 740.0, 0.36, 0.020, air.max(0.6), 0.0).wav()),
+        // falling asleep: three steps down, slow, each softer. Waking: three steps up, quicker. The camera has only two
+        ("sleep".into(), Sound::new(1.2).blow(0.0, 1318.5 / s.slide, 1318.5, 0.26, p * 1.5, air, 0.1).blow(0.28, 1318.5, 1046.5, 0.22, p * 2.0, air, 0.1).blow(0.62, 1046.5, 784.0, 0.18, p * 3.0, air, 0.2).wav()),
+        ("wake".into(), Sound::new(0.8).blow(0.0, 784.0 * s.slide, 784.0, 0.24, p, air, 0.15).blow(0.13, 784.0, 1046.5, 0.28, p, air, 0.1).blow(0.26, 1046.5, 1318.5, 0.32, p * 1.5, air, 0.0).wav()),
+        // no: the same low note twice
+        ("refuse".into(), Sound::new(0.6).blow(0.0, 784.0, 784.0, 0.40, 0.020, air, 0.6).blow(0.22, 784.0, 784.0, 0.40, 0.020, air, 0.6).wav()),
     ];
     for (i, hz) in NOTES.iter().enumerate() {
         let low = ((800.0 - hz) / 800.0).max(0.0);
