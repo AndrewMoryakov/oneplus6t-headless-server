@@ -8,6 +8,7 @@ mod live;
 mod manage;
 mod mirror;
 mod revert;
+mod sounds;
 mod ssh;
 mod util;
 
@@ -41,6 +42,8 @@ const METHODS: &[(&str, Method)] = &[
     ("port_confirm", apps::port_confirm), ("port_revert", apps::port_revert),
     ("camera", camera::camera), ("camera_shoot", camera::camera_shoot), ("camera_photo", camera::camera_photo),
     ("camera_delete", camera::camera_delete),
+    ("sounds", sounds::sounds), ("sounds_set", sounds::sounds_set), ("sounds_play", sounds::sounds_play),
+    ("keys_prepare", sounds::keys_prepare),
     ("mirrors", mirror::mirrors), ("mirror_test", mirror::mirror_test), ("mirror_set", mirror::mirror_set),
     ("mirror_restore", mirror::mirror_restore),
 ];

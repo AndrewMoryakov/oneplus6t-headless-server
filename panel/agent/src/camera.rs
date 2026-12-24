@@ -1,5 +1,6 @@
 //! Photos. The phone needs its own program for this: /opt/phone-camera/photo.sh takes one picture, puts it
-//! into photos/ beside itself and ends with a line "photo FILE" or "error: REASON".
+//! into photos/ beside itself and ends with a line "photo FILE" or "error: REASON". If it can take pictures in other
+//! ways too, a file "ways" beside it lists them, a line each: "ID LABEL". The ID becomes the program's second argument.
 use crate::util::{confirmed, need_root, re, run, s, tail, R};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 const PROGRAM: &str = "/opt/phone-camera/photo.sh";
 const PHOTOS: &str = "/opt/phone-camera/photos";
+const WAYS: &str = "/opt/phone-camera/ways";
 /// a picture travels in one answer, so a stray huge file must not
 const LARGEST: u64 = 24 << 20;
 
@@ -18,6 +20,13 @@ fn valid_name(name: &str) -> R<PathBuf> {
     Ok(Path::new(PHOTOS).join(name))
 }
 
+fn ways() -> Vec<(String, String)> {
+    let known = re(r"^([a-z0-9-]{1,20}) (\S.{0,39})$");
+    std::fs::read_to_string(WAYS).unwrap_or_default().lines().take(8)
+        .filter_map(|l| known.captures(l.trim()).map(|c| (c[1].to_owned(), c[2].to_owned())))
+        .collect()
+}
+
 pub fn camera(_: &Value) -> R {
     let mut photos: Vec<Value> = std::fs::read_dir(PHOTOS).into_iter().flatten().flatten()
         .filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok()?)))
@@ -26,17 +35,23 @@ pub fn camera(_: &Value) -> R {
         .collect();
     photos.sort_by_key(|p| -p["time"].as_i64().unwrap_or(0));
     photos.truncate(200);
-    Ok(json!({"installed": Path::new(PROGRAM).is_file(), "photos": photos}))
+    Ok(json!({"installed": Path::new(PROGRAM).is_file(), "photos": photos,
+        "ways": ways().iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>()}))
 }
 
-pub fn camera_shoot(_: &Value) -> R {
+pub fn camera_shoot(params: &Value) -> R {
     need_root()?;
+    let way = s(params, "way");
+    if !way.is_empty() && !ways().iter().any(|(id, _)| *id == way) {
+        return Err("no such way of taking a picture".into());
+    }
     // it runs as root: nobody else may be able to change it
     let meta = std::fs::metadata(PROGRAM).map_err(|_| "the camera program is not installed")?;
     if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
         return Err("the camera program must belong to root and be writable by root only".into());
     }
-    let done = run(&["sh", PROGRAM], 220)?;
+    // an empty name lets the program choose one
+    let done = if way.is_empty() { run(&["sh", PROGRAM], 220)? } else { run(&["sh", PROGRAM, "", &way], 220)? };
     let last = done.out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     if let Some(name) = last.strip_prefix("photo ").and_then(|p| Path::new(p).file_name()).and_then(|n| n.to_str()) {
         valid_name(name)?;

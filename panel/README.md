@@ -13,7 +13,11 @@ screen.
   phone powers itself off
 - **Camera**: take a photo with a program you put on the phone yourself,
   `/opt/phone-camera/photo.sh`. It saves one JPEG into `photos/` beside it and ends
-  with a line `photo FILE` or `error: REASON`. None is included here
+  with a line `photo FILE` or `error: REASON`. A file `ways` beside it (`ID LABEL`
+  per line) adds a button for each other way it can shoot. None is included here
+- **Phone keys** (on the System page), for the camera and volume keys served by `phone-buttons`
+  (see `buttons/`): choose and hear a set of sounds, and let the camera get ready before
+  the press instead of after it
 - **Network**: interfaces, Wi-Fi scan, join and forget, listening ports
 - **SSH**: sign-in settings, authorized keys, who is connected, sign-in history,
   the phone user's password

@@ -993,7 +993,7 @@ function pinForm() {
 }
 
 PAGES.system = root => {
-  const general = h('div.stack', loading()), list = h('div'), output = h('div'), about = h('div'), mirrorBox = h('div', loading());
+  const general = h('div.stack', loading()), list = h('div'), output = h('div'), about = h('div'), mirrorBox = h('div', loading()), soundBox = h('div', loading());
   const load = async () => {
     const s = await act('system', {});
     if (!s) return;
@@ -1028,6 +1028,7 @@ PAGES.system = root => {
     h('div.columns',
       h('div.stack',
         panel(T('Основное', 'General'), general),
+        panel(T('Кнопки телефона', 'Phone keys'), soundBox),
         panel(T('Питание', 'Power'), h('div.row', h('button', { onclick: () => power('reboot') }, T('Перезагрузить', 'Reboot')), h('button.danger', { onclick: () => power('poweroff') }, T('Выключить', 'Power off')))),
         panel(T('Зеркало пакетов', 'Package mirror'), mirrorBox),
         panel(T('О телефоне', 'About'), about),
@@ -1065,6 +1066,42 @@ PAGES.system = root => {
         m.original && h('button.small', { onclick: () => act('mirror_restore', {}, T('Вернули исходный список', 'Original list restored'), loadMirrors) }, T('Вернуть исходное', 'Restore the original'))));
   };
   loadMirrors();
+  const themeWords = {
+    flute: [T('Флейта', 'Flute'), T('чистая нота с лёгким дыханием', 'a clear note with a little breath')],
+    breath: [T('Выдох', 'Breath'), T('почти один воздух', 'almost only air')],
+    drop: [T('Капля', 'Drop'), T('округлый звук, быстро скользит вверх', 'a round sound that slides up quickly')],
+  };
+  const soundErrors = {
+    'the volume is zero': T('Громкость телефона на нуле, прибавьте её кнопкой на телефоне', 'The phone’s volume is zero, turn it up with its key'),
+    'the sound server does not answer': T('Звук на телефоне сейчас не работает', 'Sound does not work on the phone at the moment'),
+  };
+  const loadSounds = async () => {
+    const c = await act('sounds', {});
+    if (!c) return fill(soundBox, h('p.muted', T('Не удалось получить список', 'Could not get the list')));
+    if (!c.installed) return fill(soundBox, h('p.muted', T('На телефоне нет программы для кнопок', 'The phone has no program for its keys')));
+    const plays = [];
+    const listen = async (button, theme) => {
+      const label = button.textContent;
+      for (const b of plays) b.disabled = true;
+      button.textContent = T('Играет…', 'Playing…');
+      try { await call('sounds_play', { theme }); } catch (e) { if (e.message !== 'cancelled') toast(soundErrors[e.message] || e.message, true); }
+      button.textContent = label;
+      for (const b of plays) b.disabled = false;
+    };
+    fill(soundBox,
+      h('div', { style: 'margin-bottom:18px' },
+        h('label.check', h('input', { type: 'checkbox', checked: c.prepare, onchange: e => act('keys_prepare', { on: e.target.checked }, T('Подействует при следующем открытии камеры', 'Takes effect when the camera is opened next')).then(loadSounds) }), T('Подготовка перед снимком', 'Get ready before the picture')),
+        h('div.muted', T('Включена: после нажатия камера ещё настраивается, около секунды с рук и до семи в темноте. Выключена: всё готово заранее, и съёмка начинается сразу.', 'On: the camera still sets itself up after the press, about a second in the hand and up to seven in the dark. Off: all is ready beforehand and the picture begins at once.'))),
+      h('p.muted', T('Звуки: камера, снимок и громкость на самом телефоне. «Послушать» проигрывает звуки через его динамик.', 'Sounds: camera, shutter and volume on the phone itself. “Listen” plays them through its speaker.')),
+      table([T('Тема', 'Theme'), ''], c.themes.map(t => {
+        const [name, note] = themeWords[t.id] || [t.label, ''];
+        const play = h('button.small', { onclick: () => listen(play, t.id) }, T('Послушать', 'Listen'));
+        plays.push(play);
+        return h('tr', h('td', name, ' ', t.chosen && h('span.tag', T('сейчас', 'current')), note && h('div.muted', { style: 'font-size:12px' }, note)),
+          h('td.actions', play, h('button.small', { disabled: t.chosen, onclick: () => act('sounds_set', { theme: t.id }, T('Тема звуков: ', 'Key sounds: ') + name, loadSounds) }, T('Выбрать', 'Use'))));
+      })));
+  };
+  loadSounds();
   const i = live.state && live.state.info;
   if (i) fill(about, facts([[T('Модель', 'Model'), i.model], [T('Система', 'System'), i.os], [T('Ядро', 'Kernel'), i.kernel], [T('Архитектура', 'Architecture'), i.arch]]),
     h('p.muted', { style: 'margin-top:14px' }, T('Параметры загрузки (только чтение, меняются перепрошивкой)', 'Boot command line (read only, changes need a reflash)')),
@@ -1275,7 +1312,9 @@ PAGES.apps = root => {
 
 PAGES.camera = root => {
   const view = h('div'), list = h('div', loading());
-  const shoot = h('button.primary', { onclick: () => take() }, T('Снять', 'Take a photo'));
+  const shoot = h('button.primary', { onclick: () => take(shoot) }, T('Снять', 'Take a photo'));
+  const buttons = h('div.row', shoot);
+  let others = '[]';
   const reason = e => ({
     'a picture is being taken already': T('Телефон уже снимает, подождите', 'The phone is already taking a picture'),
     'the camera program is not installed': T('На телефоне нет программы съёмки', 'The phone has no camera program'),
@@ -1305,31 +1344,40 @@ PAGES.camera = root => {
   const load = async newest => {
     const c = await act('camera', {});
     if (!c || gone) return;
-    shoot.disabled = !c.installed;
+    if (JSON.stringify(c.ways || []) !== others) {
+      others = JSON.stringify(c.ways || []);
+      fill(buttons, shoot, (c.ways || []).map(w => {
+        const b = h('button', { onclick: () => take(b, w) }, T('Снять с ', 'Take with ') + w.label);
+        return b;
+      }));
+    }
+    for (const b of buttons.children) b.disabled = !c.installed;
     fill(list, !c.installed ? h('p.muted', reason('the camera program is not installed'))
       : !c.photos.length ? h('p.muted', T('Снимков пока нет', 'No photos yet'))
-        : table([T('Снят', 'Taken'), T('Размер', 'Size'), ''], c.photos.map(p => h('tr', h('td', when(p.time)), h('td.muted', bytes(p.size)),
+        : table([T('Снят', 'Taken'), T('Размер', 'Size'), ''], c.photos.map(p => h('tr', h('td', when(p.time), ' ', h('span.muted', ((c.ways || []).find(w => p.name.endsWith('-' + w.id + '.jpg')) || { label: '' }).label)), h('td.muted', bytes(p.size)),
           h('td.actions', h('button.small', { onclick: () => open(p.name) }, T('Показать', 'Show')))))));
     const first = newest || (!shown && c.photos[0] && c.photos[0].name);
     if (first) await open(first);
   };
-  const take = async () => {
-    shoot.disabled = true;
+  const take = async (button, way) => {
+    const label = button.textContent;
+    for (const b of buttons.children) b.disabled = true;
     const started = Date.now();
-    const count = () => { shoot.textContent = T('Снимаю… ', 'Taking… ') + Math.round((Date.now() - started) / 1000) + T(' с', ' s'); };
+    const count = () => { button.textContent = T('Снимаю… ', 'Taking… ') + Math.round((Date.now() - started) / 1000) + T(' с', ' s'); };
     count();
     const clock = setInterval(count, 1000);
     try {
-      const r = await call('camera_shoot');
+      const r = await call('camera_shoot', way ? { way: way.id } : {});
+      if (way && !r.name.endsWith('-' + way.id + '.jpg')) toast(way.label + T(' не сработал, это обычный снимок', ' did not work, this is an ordinary photo'), true);
       if (!gone) await load(r.name);
     } catch (e) {
       if (e.message !== 'cancelled') toast(reason(e.message), true);
     }
     clearInterval(clock);
-    shoot.textContent = T('Снять', 'Take a photo');
-    shoot.disabled = false;
+    button.textContent = label;
+    for (const b of buttons.children) b.disabled = false;
   };
-  fill(root, h('div.row.spread.pagehead', h('div', h('h1', T('Камера', 'Camera')), h('p.muted', T('Основная камера. Снимок занимает около минуты: телефон замеряет свет, снимает серию кадров и складывает их в один. В темноте держите его неподвижно. Нужны права админа.', 'The main camera. A photo takes about a minute: the phone meters the light, takes a burst and merges it into one picture. Keep it still in the dark. Needs administrator rights.'))), shoot),
+  fill(root, h('div.row.spread.pagehead', h('div', h('h1', T('Камера', 'Camera')), h('p.muted', T('Основная камера. Снимок занимает 15–30 секунд, в темноте дольше: телефон замеряет свет, снимает серию кадров и складывает их в один. В темноте держите его неподвижно. Нужны права админа.', 'The main camera. A photo takes 15 to 30 seconds, longer in the dark: the phone meters the light, takes a burst and merges it into one picture. Keep it still in the dark. Needs administrator rights.'))), buttons),
     h('div.stack', panel(null, view), panel(T('Снимки на телефоне', 'Photos on the phone'), list)));
   load();
   return { leave() { gone = true; } };
