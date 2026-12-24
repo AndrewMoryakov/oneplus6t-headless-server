@@ -72,6 +72,7 @@ to `ExecStart`: it then only writes to the kernel log (`dmesg | grep phone-guard
 
 A frozen test file system made it restart the phone for real, with the waiting
 times shortened; the phone was back in about a minute. The radio cases were only
-tried with invented faults, never with a dead modem. The repair for a missing
-network has not been tried on a real network. A CPU stuck for good was not tried at
+tried with invented faults, never with a dead modem. Switching Wi-Fi off and on with
+the same commands brought the network back after 4 seconds; the guard has not met a
+really lost network yet. A CPU stuck for good was not tried at
 all.
