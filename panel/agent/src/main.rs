@@ -7,9 +7,11 @@ mod camera;
 mod live;
 mod manage;
 mod mirror;
+mod modes;
 mod revert;
 mod sounds;
 mod ssh;
+mod thumbs;
 mod util;
 
 use serde_json::{json, Value};
@@ -41,9 +43,10 @@ const METHODS: &[(&str, Method)] = &[
     ("ports", apps::ports), ("port_open", apps::port_open), ("port_close", apps::port_close),
     ("port_confirm", apps::port_confirm), ("port_revert", apps::port_revert),
     ("camera", camera::camera), ("camera_shoot", camera::camera_shoot), ("camera_photo", camera::camera_photo),
-    ("camera_delete", camera::camera_delete),
+    ("camera_thumb", camera::camera_thumb), ("camera_delete", camera::camera_delete),
     ("sounds", sounds::sounds), ("sounds_set", sounds::sounds_set), ("sounds_play", sounds::sounds_play),
     ("keys_prepare", sounds::keys_prepare),
+    ("modes", modes::modes), ("mode_set", modes::mode_set),
     ("mirrors", mirror::mirrors), ("mirror_test", mirror::mirror_test), ("mirror_set", mirror::mirror_set),
     ("mirror_restore", mirror::mirror_restore),
 ];

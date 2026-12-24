@@ -141,7 +141,41 @@ td.num, th.num { text-align: right; white-space: nowrap; }
 td.actions { white-space: nowrap; text-align: right; }
 td.actions button { margin-left: 4px; }
 tbody tr:hover { background: var(--raised); }
-.photo { display: block; max-width: 100%; max-height: 78vh; margin: 0 auto; border-radius: 10px; }
+/* photos: rows of one height with every picture in its own shape, so nothing is cropped and room is kept for them */
+.wall h2 { font-size: 13px; font-weight: 500; color: var(--muted); margin: 18px 0 8px; }
+.shots { --row: 190px; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px; }
+/* takes what is left of the last line, so that its pictures do not grow */
+.shots::after { content: ''; flex: 1000000 0 0; }
+.shot { position: relative; flex: var(--ar) 1 calc(var(--ar) * var(--row)); aspect-ratio: var(--ar); min-width: 0; background: var(--raised); border-radius: 6px; scroll-margin: 90px 0; }
+.shot .open { position: absolute; inset: 0; width: 100%; min-height: 0; padding: 0; border: 0; border-radius: 6px; background: none; }
+.shot img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: 6px; opacity: 0; transition: opacity .2s; }
+.shot img[src] { opacity: 1; }
+.shot .open:hover img { filter: brightness(1.08); }
+.mark { position: absolute; left: 6px; bottom: 6px; padding: 0 7px; border-radius: 99px; background: rgba(5, 10, 18, .66); color: #fff; font-size: 11px; pointer-events: none; }
+.trouble { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 4px; color: var(--muted); font-size: 12px; line-height: 1.25; text-align: center; pointer-events: none; }
+.trouble button { pointer-events: auto; }
+.coming { display: grid; place-items: center; border: 1px dashed var(--muted); color: var(--muted); font-size: 13px; text-align: center; }
+.nothing { text-align: center; padding: 40px 18px; }
+
+html.viewing, html.viewing body { overflow: hidden; }
+dialog.viewer { width: 100%; height: 100%; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; border-radius: 0; background: var(--bg); overflow: hidden; }
+dialog.viewer[open] { display: flex; flex-direction: column; }
+.viewer header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 14px; background: var(--surface); border-bottom: 1px solid var(--line); }
+.viewer header .grow { min-width: 0; overflow-wrap: anywhere; }
+.viewer header strong, .viewer header .muted { display: block; }
+.viewer header .muted { font-size: 12.5px; }
+.viewer .frame { position: relative; flex: 1; min-height: 0; }
+.viewer .stage { display: flex; width: 100%; height: 100%; overflow: hidden; touch-action: pan-y pinch-zoom; }
+.viewer .stage img { width: 100%; height: 100%; margin: auto; object-fit: contain; cursor: zoom-in; user-select: none; }
+.viewer .stage.zoomed { overflow: auto; touch-action: auto; }
+.viewer .stage.zoomed img { flex: none; height: auto; cursor: grab; }
+.viewer button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.viewer button[aria-disabled="true"] { opacity: .35; cursor: default; }
+.viewer .turn { position: absolute; top: calc(50% - 28px); width: 40px; height: 56px; padding: 0; font-size: 26px; line-height: 1; background: color-mix(in srgb, var(--surface) 80%, transparent); }
+.viewer .turn.newer { left: 8px; }
+.viewer .turn.older { right: 8px; }
+.viewer .vnote { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; width: max-content; max-width: 90%; padding: 6px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+.viewer .vnote:empty { display: none; }
 .tag { font-size: 11.5px; border: 1px solid var(--line); border-radius: 99px; padding: 0 8px; color: var(--muted); white-space: nowrap; }
 
 .log { max-height: calc(100vh - 290px); min-height: 320px; overflow: auto; }
@@ -190,5 +224,7 @@ td.wrap { overflow-wrap: anywhere; min-width: 150px; }
   .overview, .columns { grid-template-columns: minmax(0, 1fr); }
   .vital { grid-template-columns: 130px minmax(0, 1fr); gap: 10px; }
   .log div { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .shots { --row: 112px; }
+  .viewer header .row { width: 100%; justify-content: flex-end; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

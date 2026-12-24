@@ -14,7 +14,12 @@ screen.
 - **Camera**: take a photo with a program you put on the phone yourself,
   `/opt/phone-camera/photo.sh`. It saves one JPEG into `photos/` beside it and ends
   with a line `photo FILE` or `error: REASON`. A file `ways` beside it (`ID LABEL`
-  per line) adds a button for each other way it can shoot. None is included here
+  per line) adds a button for each other way it can shoot. None is included here.
+  The photos are a grid by day, newest first, and a click opens one over the whole
+  window: the others by arrows or swipe, actual size, download, delete. Pictures
+  taken with the phone's keys turn up by themselves. The grid loads small pictures
+  only (long side 480 px), which the phone makes once, one at a time, when they are
+  first looked at
 - **Phone keys** (on the System page), for the camera and volume keys served by `phone-buttons`
   (see `buttons/`): choose and hear a set of sounds, and let the camera get ready before
   the press instead of after it
@@ -29,6 +34,9 @@ screen.
   modules, and a list of what was saved across reboots
 - **System**: host name, time zone, auto-suspend, graphical shell, packages,
   reboot, the panel PIN, the package mirror
+- **Power mode** (System page, live, also after a move of the slider): economical,
+  balanced or performance, if
+  `phone-mode` is installed (see `mode/`)
 - **Notices**: the panel checks the phone in the background and notes a low
   battery, heat, a phone that stopped answering, failed services and a locked
   panel
@@ -47,6 +55,7 @@ The panel does keep a few files on the phone:
 | Path | What |
 |---|---|
 | `~/.cache/phone-panel/` | the agent |
+| `~/.cache/phone-panel/thumbs/` | small copies of your photos for the grid, readable by you only; one per photo listed (200 at most), gone with its photo |
 | `/run/phone-panel/` | the copy run as root, writable by root only, gone after a reboot |
 | `~/.config/phone-panel/` | the PIN hash, the lock and `set-pin` |
 | `/etc/ssh/sshd_config.d/10-phone-panel.conf` | SSH settings changed on the page |
@@ -198,7 +207,14 @@ The screen is dead, so losing the network means pressing buttons or reflashing.
   with the address and browser they came from. PINs, passwords and console
   commands are not logged.
 - Stopping what keeps the phone reachable (SSH, the USB network, NetworkManager,
-  the Wi-Fi helpers) requires typing its name.
+  the Wi-Fi helpers) requires typing its name, also when one of its processes is
+  ended on the Processes page.
+- The console stops a command after 60 seconds. Installing and removing packages
+  is never stopped half-way: it runs as a system unit of its own, so it goes on
+  when the link drops or the panel restarts. One such change at a time, and no
+  restart from the panel meanwhile. `/var/log/apk.log` has the outcome.
+- Removing a package first shows everything that goes with it, and is refused if
+  that includes what the phone needs to start or to stay on the network.
 - Kernel changes last until reboot unless you tick "Keep after reboot". Saved
   lines go to `90-phone-panel.conf` files and can be removed from the page.
 
@@ -232,12 +248,19 @@ screen backlight.
 Tried on the phone since: a wrong and the right sudo password, reading that does
 not renew the admin rights, adding and removing a key as root. Only in tests, with
 a stand-in for the phone: the admin rights staying with one sign-in and the pause
-after wrong sudo passwords. Not tried: undoing a change that failed to apply, and
+after wrong sudo passwords. Tried with a stand-in program called `apk`: a change
+longer than the limit. A real `apk add` went on after the panel was killed. One small package was
+installed and removed. The
+refusals to remove vital packages were tried, nothing was removed. Not tried: undoing a change that failed to apply, and
 restarting a kept program after a clean exit.
+
+The photo grid and viewer were run in headless Firefox against a made-up phone and
+against a real one with 65 photos: about 0.7 s for a small picture the first time.
+Swiping with a finger has not been tried on a real touch screen.
 
 Not tested: USB, anything across a real reboot, reboot and power off, a program
 run as root or on a calendar time actually firing, joining or forgetting a Wi-Fi
-network, turning Wi-Fi off, installing and removing packages, switching the
+network, turning Wi-Fi off, upgrading the whole system, switching the
 graphical shell off, turning password sign-in off (only the refusal without
 typed confirmation). The phone has not been run down to the level where it
 powers itself off.

@@ -23,10 +23,10 @@ const STYLE: &str = include_str!("../../web/app.css");
 
 /// methods that only read; everything else is written to the log with its sender
 /// and, over the root session, keeps the admin rights open
-const READS: [&str; 24] = [
+const READS: [&str; 26] = [
     "metrics", "health", "info", "services", "unit_log", "processes", "logs", "network", "wifi_scan", "kernel",
     "sysctl", "system", "packages", "whoami", "ssh_info", "ssh_settings", "battery_history", "apps", "app_log",
-    "ports", "mirrors", "camera", "camera_photo", "sounds",
+    "ports", "mirrors", "camera", "camera_photo", "camera_thumb", "sounds", "modes",
 ];
 /// the only parameters that may appear in the log: never a PIN, password or command
 const LOGGED: [&str; 24] = [

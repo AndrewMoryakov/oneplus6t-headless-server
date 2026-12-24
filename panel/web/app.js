@@ -10,6 +10,7 @@ const T = (ru, en) => (lang === 'ru' ? ru : en);
 
 // Power from the cable is what the charger reports, not the state of the USB network.
 const cabled = m => m.chargers.some(c => c.online === 1);
+const modeName = id => ({ economical: T('Экономичный', 'Economical'), balanced: T('Сбалансированный', 'Balanced'), performance: T('Производительный', 'Performance') })[id];
 const when = seconds => new Date(seconds * 1000).toLocaleString(lang, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 
 // -- DOM ----------------------------------------------------------------------
@@ -152,6 +153,7 @@ const WHY = {
   network: () => T('Сеть изменится. Если панель ходит на телефон по Wi-Fi, она его потеряет, и вернуть связь отсюда не получится: только по SSH через USB-кабель.',
     'The network will change. If the panel reaches the phone over Wi-Fi it will lose it and cannot undo this: only SSH over the USB cable can.'),
   careful: () => T('Изменение с заметными последствиями.', 'A change with noticeable consequences.'),
+  battery: () => T('Батарея будет садиться быстрее, даже когда телефон ничем не занят. Режим останется и после перезагрузки, пока не выбрать другой или не сдвинуть переключатель.', 'The battery will drain faster, even while the phone is idle. The mode stays after a reboot too, until another is chosen or the slider is moved.'),
   power: () => T('Выключенный телефон включается только кнопкой на нём самом.',
     'A powered-off phone can only be started with its own button.'),
 };
@@ -168,7 +170,11 @@ function describe(method, p) {
     case 'wifi_connect': return T(`Подключиться к сети «${p.ssid}»`, `Join the network “${p.ssid}”`);
     case 'wifi_forget': return T(`Забыть сеть «${p.name}»`, `Forget the network “${p.name}”`);
     case 'wifi_radio': return T('Выключить Wi-Fi', 'Turn Wi-Fi off');
-    case 'package_action': return T(`Удалить пакет ${p.name}`, `Remove the package ${p.name}`);
+    case 'package_action': {
+      const more = (p.with || []).filter(n => n !== p.name);
+      return T(`Удалить пакет ${p.name}`, `Remove the package ${p.name}`)
+        + (more.length ? T(`. Вместе с ним уйдут ещё ${more.length}: `, `. With it go ${more.length} more: `) + more.slice(0, 30).join(', ') + (more.length > 30 ? '…' : '') : '');
+    }
     case 'process_signal': return T(`Послать ${p.signal} процессу ${p.pid}`, `Send ${p.signal} to process ${p.pid}`);
     case 'set_autosuspend': return T('Снова разрешить засыпание', 'Allow auto-suspend again');
     case 'set_graphics': return T('Выключить графическую оболочку', 'Switch off the graphical shell');
@@ -187,6 +193,7 @@ function describe(method, p) {
       if (p.kind === 'module_unload') return T(`Выгрузить модуль ${p.target}`, `Unload the module ${p.target}`);
       if (p.kind === 'module_blacklist') return T(`Запретить модуль ${p.target}`, `Block the module ${p.target}`);
       return `${p.target} = ${p.value}`;
+    case 'mode_set': return T('Производительный режим от батареи', 'Performance on battery');
     default: return method;
   }
 }
@@ -220,6 +227,18 @@ async function call(method, params = {}) {
   }
 }
 
+// What the phone refuses, in the reader's language.
+function plain(message) {
+  const vital = /^not removed, the phone needs what would go with it: (.*)$/.exec(message);
+  if (vital) return T('Не удалено. Вместе с этим пакетом ушло бы то, без чего телефон не включится или пропадёт из сети: ', 'Not removed. With this package would go what the phone needs to start or to stay on the network: ') + vital[1];
+  const kept = /^(\S+) must not be stopped, its settings forbid it$/.exec(message);
+  if (kept) return T(`Не остановлено: службу ${kept[1]} останавливать нельзя, так задано в её настройках`, `Not stopped: ${kept[1]} must not be stopped, its settings forbid it`);
+  const pinned = /^(\S+) stays loaded: /.exec(message);
+  if (pinned) return T(`Не выгружено: без ${pinned[1]} ядро падает. Убрать его можно только перезагрузкой`, `Not unloaded: taking ${pinned[1]} out crashes the kernel. Only a reboot removes it`);
+  if (message.startsWith('still changing packages')) return T('Пакеты ещё меняются. Прерывать это нельзя, поэтому телефон продолжает сам. Загляните сюда через несколько минут', 'Packages are still being changed. That is never stopped half-way, the phone goes on by itself. Look again in some minutes');
+  return message;
+}
+
 // Run an action, report the outcome, then refresh the view.
 async function act(method, params, message, after) {
   try {
@@ -228,7 +247,7 @@ async function act(method, params, message, after) {
     if (after) await after(result);
     return result;
   } catch (e) {
-    if (e.message !== 'cancelled') toast(e.message, true);
+    if (e.message !== 'cancelled') toast(plain(e.message), true);
     return undefined;
   }
 }
@@ -469,6 +488,7 @@ function signin() {
   if (page && page.leave) page.leave();
   page = null; bar = null;
   session.clear();
+  forgetAlbum();
   document.querySelectorAll('dialog').forEach(d => d.remove());
   fill($('top')); fill($('nav'));
   const box = h('div.panel.signin');
@@ -585,7 +605,16 @@ PAGES.overview = root => {
     find.disabled = false;
     if (r) toast(!r.sound ? T('Телефон не смог проиграть звук', 'The phone could not play the sound') : r.light ? T('Телефон сыграл звук и помигал вспышкой', 'The phone played a sound and blinked the flash') : T('Телефон сыграл звук. Вспышка мигает только с правами админа.', 'The phone played a sound. The flash blinks only with admin rights.'), !r.sound);
   } }, T('Найти телефон', 'Find the phone'));
-  fill(root, h('div.row.spread.pagehead', h('h1', T('Обзор', 'Overview')), find),
+  const mode = h('p.muted', { 'aria-live': 'polite' });
+  let modeNow = '';
+  const showMode = m => {
+    const key = JSON.stringify(m || null);
+    if (key === modeNow) return;
+    modeNow = key;
+    fill(mode, m && m.installed && [T('Режим: ', 'Mode: '), h('a', { href: '#system' }, modeName(m.chosen).toLowerCase()),
+      m.chosen !== m.applied && T(', ждёт зарядное', ', waits for the charger')]);
+  };
+  fill(root, h('div.row.spread.pagehead', h('div', h('h1', T('Обзор', 'Overview')), mode), find),
     h('div.overview',
       h('section.panel.xray', phone,
         h('div.scale', '25 °C', h('i'), '85 °C'),
@@ -597,6 +626,7 @@ PAGES.overview = root => {
       const rules = state && state.notify;
       if (rules) showNotices(rules);
       vitals.forEach(v => v.refresh(m));
+      showMode(m.mode);
       const list = [];
       const add = (level, text) => list.push(h('li', h('span.dot.' + level), h('span', text)));
       const low = rules ? rules.battery_low : 20;
@@ -892,15 +922,16 @@ PAGES.console = root => {
     try {
       const r = await call('run_command', { command, as_root: asRoot.checked });
       result.replaceWith(h('pre', (r.cut ? T('[начало обрезано]\n', '[the beginning is cut]\n') : '') + r.output));
-      if (r.timed_out) entry.append(h('div.bad-text', T('Остановлено: команда работала дольше 60 с', 'Stopped: the command ran past 60 s')));
+      if (r.running) entry.append(h('div.muted', T('Ещё работает: пакеты меняются, прерывать это нельзя. Телефон закончит сам, итог будет в /var/log/apk.log', 'Still running: packages are being changed, that is never stopped half-way. The phone finishes by itself, the outcome is in /var/log/apk.log')));
+      else if (r.timed_out) entry.append(h('div.bad-text', T('Остановлено: команда работала дольше 60 с', 'Stopped: the command ran past 60 s')));
       else if (r.code !== 0) entry.append(h('div.bad-text', T(`Код возврата ${r.code}`, `Exit code ${r.code}`)));
     } catch (e) {
-      result.textContent = e.message === 'cancelled' ? T('Отменено', 'Cancelled') : e.message;
+      result.textContent = e.message === 'cancelled' ? T('Отменено', 'Cancelled') : plain(e.message);
     }
     out.scrollTop = out.scrollHeight;
     input.focus();
   };
-  fill(root, head(T('Консоль', 'Console'), T('Команда выполняется на телефоне и возвращает вывод. Это не терминал: программы, которые ждут ввода или рисуют весь экран, здесь не работают. Нужны права админа.', 'Runs a command on the phone and shows its output. It is not a terminal: programs that wait for input or draw full screen do not work here. Needs administrator rights.')),
+  fill(root, head(T('Консоль', 'Console'), T('Команда выполняется на телефоне и возвращает вывод. Это не терминал: программы, которые ждут ввода или рисуют весь экран, здесь не работают. Через 60 секунд команда останавливается, кроме установки и удаления пакетов: их телефон доводит до конца сам. Нужны права админа.', 'Runs a command on the phone and shows its output. It is not a terminal: programs that wait for input or draw full screen do not work here. A command is stopped after 60 seconds, except installing and removing packages: the phone finishes those by itself. Needs administrator rights.')),
     panel(null, out, h('form.toolbar', { onsubmit: e => { e.preventDefault(); run(); } }, input, h('label.check', asRoot, T('От имени root', 'As root')), h('button.primary', T('Выполнить', 'Run')))));
   input.focus();
 };
@@ -996,7 +1027,7 @@ function pinForm() {
 }
 
 PAGES.system = root => {
-  const general = h('div.stack', loading()), list = h('div'), output = h('div'), about = h('div'), mirrorBox = h('div', loading()), soundBox = h('div', loading());
+  const general = h('div.stack', loading()), list = h('div'), output = h('div'), about = h('div'), mirrorBox = h('div', loading()), soundBox = h('div', loading()), modeBox = h('div', loading());
   const load = async () => {
     const s = await act('system', {});
     if (!s) return;
@@ -1013,7 +1044,14 @@ PAGES.system = root => {
   };
   const query = h('input', { type: 'search', placeholder: T('Название пакета', 'Package name') });
   const available = h('input', { type: 'checkbox' });
-  const pkg = (action, name) => act('package_action', { action, name }, T('Готово', 'Done'), r => { fill(output, h('pre.mono', r.output)); search(); });
+  const pkg = async (action, name) => {
+    const params = { action, name };
+    if (action === 'del') {
+      params.with = await act('package_action', { action: 'plan', name });
+      if (!params.with) return;
+    }
+    act('package_action', params, T('Готово', 'Done'), r => { fill(output, h('pre.mono', r.output)); search(); });
+  };
   const search = async () => {
     fill(list, loading());
     const rows = await act('packages', { query: query.value, available: available.checked });
@@ -1031,6 +1069,7 @@ PAGES.system = root => {
     h('div.columns',
       h('div.stack',
         panel(T('Основное', 'General'), general),
+        panel(T('Режим работы', 'Power mode'), modeBox),
         panel(T('Кнопки телефона', 'Phone keys'), soundBox),
         panel(T('Питание', 'Power'), h('div.row', h('button', { onclick: () => power('reboot') }, T('Перезагрузить', 'Reboot')), h('button.danger', { onclick: () => power('poweroff') }, T('Выключить', 'Power off')))),
         panel(T('Зеркало пакетов', 'Package mirror'), mirrorBox),
@@ -1069,6 +1108,29 @@ PAGES.system = root => {
         m.original && h('button.small', { onclick: () => act('mirror_restore', {}, T('Вернули исходный список', 'Original list restored'), loadMirrors) }, T('Вернуть исходное', 'Restore the original'))));
   };
   loadMirrors();
+  const modes = [
+    ['economical', modeName('economical'), T('Частоты процессора и графики ограничены: под нагрузкой медленнее, зато ток меньше.', 'Processor and graphics clocks are capped: slower under load, but drawing less.')],
+    ['balanced', modeName('balanced'), T('Обычная работа телефона, ничего не изменено.', 'The phone as usual, nothing is changed.')],
+    ['performance', modeName('performance'), T('Процессор не сбавляет частоту, Wi-Fi не дремлет. Без зарядного телефон работает как в сбалансированном, если не включить режим и для батареи.', 'The processor keeps its top clock and Wi-Fi never dozes. Without a charger the phone works as balanced, unless the mode is turned on for the battery too.')],
+  ];
+  // comes with every live reading, so the slider is seen here at once; drawn anew only when it changed
+  let modeNow = '';
+  const showModes = m => {
+    const key = JSON.stringify(m || null);
+    if (key === modeNow) return;
+    modeNow = key;
+    if (!m) return fill(modeBox, h('p.muted', T('Не удалось узнать режим', 'Could not get the mode')));
+    if (!m.installed) return fill(modeBox, h('p.muted', T('На телефоне нет программы для режимов', 'The phone has no program for the modes')));
+    fill(modeBox,
+      m.chosen !== m.applied && h('p', h('span.dot.warn'), ' ', T('Зарядного нет или оно слабое: пока телефон работает как в сбалансированном.', 'No charger, or a weak one: for now the phone works as balanced.')),
+      table([T('Режим', 'Mode'), ''], modes.map(([id, name, note]) => h('tr', h('td', name, ' ', m.chosen === id && h('span.tag', id === 'performance' && m.anyway ? T('сейчас, и от батареи', 'current, on battery too') : T('сейчас', 'current')), h('div.muted', { style: 'font-size:12px' }, note)),
+        h('td.actions',
+          h('button.small', { disabled: m.chosen === id && !m.anyway, onclick: () => act('mode_set', { id }, T('Режим: ', 'Mode: ') + name, loadModes) }, id === 'performance' ? T('С зарядным', 'On a charger') : T('Выбрать', 'Use')),
+          id === 'performance' && h('button.small', { disabled: m.chosen === id && m.anyway, onclick: () => act('mode_set', { id, anyway: true }, T('Режим: ', 'Mode: ') + name, loadModes) }, T('И от батареи', 'On battery too')))))),
+      h('p.muted', { style: 'margin-top:12px' }, T('То же делает переключатель сбоку телефона: вверх экономичный, посередине сбалансированный, вниз производительный (от батареи он включается только здесь). Действует то, что тронуто последним.', 'The slider on the side of the phone does the same: top economical, middle balanced, bottom performance (on battery only from here). Whatever was touched last wins.')));
+  };
+  const loadModes = async () => showModes(await act('modes', {}));
+  loadModes();
   const themeWords = {
     flute: [T('Флейта', 'Flute'), T('чистая нота с лёгким дыханием', 'a clear note with a little breath')],
     breath: [T('Выдох', 'Breath'), T('почти один воздух', 'almost only air')],
@@ -1110,6 +1172,7 @@ PAGES.system = root => {
     h('p.muted', { style: 'margin-top:14px' }, T('Параметры загрузки (только чтение, меняются перепрошивкой)', 'Boot command line (read only, changes need a reflash)')),
     h('div.mono', { style: 'max-height:120px;overflow:auto;overflow-wrap:anywhere' }, i.cmdline));
   load(); search();
+  return { update: m => { if (m.mode) showModes(m.mode); } };
 };
 
 // -- battery ------------------------------------------------------------------
@@ -1313,77 +1376,423 @@ PAGES.apps = root => {
   load();
 };
 
-PAGES.camera = root => {
-  const view = h('div'), list = h('div', loading());
-  const shoot = h('button.primary', { onclick: () => take(shoot) }, T('Снять', 'Take a photo'));
-  const buttons = h('div.row', shoot);
-  let others = '[]';
-  const reason = e => ({
-    'a picture is being taken already': T('Телефон уже снимает, подождите', 'The phone is already taking a picture'),
-    'the camera program is not installed': T('На телефоне нет программы съёмки', 'The phone has no camera program'),
-    'the camera gave no frames': T('Камера не отдала кадры. Попробуйте ещё раз; если повторится, перезагрузите телефон.', 'The camera gave no frames. Try again; if it repeats, reboot the phone.'),
-    'camera driver did not start': T('Драйвер камеры не запустился', 'The camera driver did not start'),
-    'processing failed': T('Кадры сняты, но обработка не удалась', 'The frames are there, but processing failed'),
-  }[e] || e);
-  let shown = null, opening = 0, gone = false;
-  const open = async name => {
-    const turn = ++opening;
-    fill(view, h('p.muted', T('Загружаю снимок…', 'Loading the photo…')));
-    try {
-      const { jpeg } = await call('camera_photo', { name });
-      if (gone || turn !== opening) return;
-      shown = name;
-      const save = h('button', { onclick: async () => {
-        const link = h('a', { href: URL.createObjectURL(new Blob([Uint8Array.from(atob(jpeg), c => c.charCodeAt(0))], { type: 'image/jpeg' })), download: name });
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(link.href), 10000);
-      } }, T('Скачать', 'Download'));
-      const remove = h('button.danger', { onclick: () => act('camera_delete', { name }, T('Снимок удалён', 'Photo deleted'), () => { shown = null; fill(view); return load(); }) }, T('Удалить', 'Delete'));
-      fill(view, h('img.photo', { src: 'data:image/jpeg;base64,' + jpeg, alt: T('Снимок ', 'Photo ') + name }), h('div.row', { style: 'margin-top:12px' }, h('span.muted.mono.grow', name), save, remove));
-    } catch (e) {
-      if (!gone && turn === opening) fill(view, h('p.bad-text', reason(e.message)));
+// -- camera -------------------------------------------------------------------
+
+// Fetched pictures stay in this tab's memory until the sign-in ends: the small ones and the last few full ones.
+// `taking` is when the shot this tab asked for began, `done` belongs to the camera page on screen.
+const album = { list: null, small: new Map(), full: new Map(), taking: null, done: null };
+function forgetAlbum() {
+  album.list = album.taking = null;
+  album.small.clear();
+  album.full.clear();
+}
+// a replaced or still half-copied picture is another one
+const photoKey = p => `${p.name}/${p.time}/${p.size}`;
+const asImage = jpeg => 'data:image/jpeg;base64,' + jpeg;
+const lostLink = message => /not connected|connection lost|did not answer|fetch/i.test(message);
+const cameraSays = e => ({
+  'a picture is being taken already': T('Телефон уже снимает, подождите', 'The phone is already taking a picture'),
+  'the camera program is not installed': T('На телефоне нет программы съёмки', 'The phone has no camera program'),
+  'the camera gave no frames': T('Камера не отдала кадры. Попробуйте ещё раз; если повторится, перезагрузите телефон.', 'The camera gave no frames. Try again; if it repeats, reboot the phone.'),
+  'camera driver did not start': T('Драйвер камеры не запустился', 'The camera driver did not start'),
+  'processing failed': T('Кадры сняты, но обработка не удалась', 'The frames are there, but processing failed'),
+  'the picture cannot be read': T('Файл не читается как снимок', 'The file cannot be read as a picture'),
+  'no such photo': T('Такого снимка на телефоне уже нет', 'That photo is no longer on the phone'),
+  'the phone is not connected': T('Нет связи с телефоном', 'The phone is not connected'),
+  'connection lost': T('Связь с телефоном прервалась', 'The link to the phone dropped'),
+  'the phone did not answer in time': T('Телефон не ответил вовремя', 'The phone did not answer in time'),
+}[e] || e);
+const dayName = time => {
+  const date = new Date(time * 1000), today = new Date();
+  const midnight = d => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const ago = Math.round((midnight(today) - midnight(date)) / 86400000);
+  if (ago === 0) return T('Сегодня', 'Today');
+  if (ago === 1) return T('Вчера', 'Yesterday');
+  return date.toLocaleDateString(lang, { day: 'numeric', month: 'long', year: date.getFullYear() === today.getFullYear() ? undefined : 'numeric' });
+};
+const fullWhen = time => new Date(time * 1000).toLocaleString(lang, { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+// Only what changed is touched: pictures stay loaded, focus and the scroll position stay where they are.
+const arrange = (box, nodes) => {
+  for (const old of [...box.children]) if (!nodes.includes(old)) old.remove();
+  nodes.forEach((node, i) => { if (box.children[i] !== node) box.insertBefore(node, box.children[i] || null); });
+};
+
+// One picture over the whole window. It is a history entry of its own, so that Back closes it.
+function photoViewer({ photos, label, remove, closed }) {
+  let name = null, at = 0, zoomed = false, later = null, fetching = false, failed = null, leaving = false, press = null, dragged = false;
+  const photo = () => photos()[at];
+  const img = h('img', { draggable: 'false' });
+  const stage = h('div.stage', img);
+  const title = h('strong'), about = h('span.muted'), note = h('div.vnote', { role: 'status' });
+  const zoom = h('button', { onclick: () => zoomTo(!zoomed), 'aria-label': T('Настоящий размер', 'Actual size'), 'aria-pressed': 'false' }, '1:1');
+  const save = h('button', { onclick: () => download() }, T('Скачать', 'Download'));
+  const drop = h('button.danger', { onclick: () => remove(name) }, T('Удалить', 'Delete'));
+  const shut = h('button', { onclick: () => close(), 'aria-label': T('Закрыть', 'Close') }, '✕');
+  const newer = h('button.turn.newer', { onclick: () => step(-1), 'aria-label': T('Новее', 'Newer') }, '‹');
+  const older = h('button.turn.older', { onclick: () => step(1), 'aria-label': T('Старее', 'Older') }, '›');
+  const box = h('dialog.viewer', { 'aria-label': T('Просмотр снимка', 'Photo viewer') },
+    h('header', h('div.grow', { 'aria-live': 'polite' }, title, about), h('div.row', zoom, save, drop, shut)),
+    h('div.frame', stage, newer, older, note));
+  // not `disabled`: a button keeps the focus while the next picture is on its way
+  const able = (button, yes) => button.setAttribute('aria-disabled', String(!yes));
+
+  function paint() {
+    const p = photo(), key = photoKey(p), full = album.full.get(key), src = full || album.small.get(key);
+    if (!src) img.removeAttribute('src');
+    else if (img.getAttribute('src') !== src) img.src = src;
+    img.alt = T('Снимок ', 'Photo ') + fullWhen(p.time);
+    title.textContent = fullWhen(p.time);
+    about.textContent = [bytes(p.size), p.width && `${p.width}×${p.height}`, label(p), p.name].filter(Boolean).join(' · ');
+    able(zoom, full); able(save, full); able(newer, at > 0); able(older, at < photos().length - 1);
+    const problem = !full && failed && failed.key === key;
+    const says = full ? '' : problem ? failed.text : T('Загружаю снимок…', 'Loading the photo…');
+    if (note.dataset.says !== says) {
+      note.dataset.says = says;
+      fill(note, says || null, problem && h('button.small', { onclick: () => { failed = null; shut.focus(); paint(); getFull(); } }, T('Повторить', 'Retry')));
     }
+  }
+
+  // One full picture on the way at a time, the phone cannot take a request back; then the one shown by then.
+  async function getFull() {
+    if (fetching) return;
+    fetching = true;
+    for (let p; name && (p = photo()) && !album.full.has(photoKey(p)) && !(failed && failed.key === photoKey(p));) {
+      const key = photoKey(p);
+      try {
+        album.full.set(key, asImage((await call('camera_photo', { name: p.name })).jpeg));
+        for (const old of [...album.full.keys()].slice(0, -3)) album.full.delete(old);
+      } catch (e) {
+        failed = { key, text: cameraSays(e.message) };
+      }
+      if (name) paint();
+    }
+    fetching = false;
+  }
+
+  // Actual size: one pixel of the picture on one of the screen, the point given in the middle.
+  function zoomTo(on, [x, y] = [.5, .5]) {
+    if (on && !(name && album.full.has(photoKey(photo())))) return;
+    zoomed = on;
+    stage.classList.toggle('zoomed', on);
+    zoom.setAttribute('aria-pressed', String(on));
+    img.style.width = on ? (photo().width || img.naturalWidth) / devicePixelRatio + 'px' : '';
+    if (on) stage.scrollTo(img.clientWidth * x - stage.clientWidth / 2, img.clientHeight * y - stage.clientHeight / 2);
+  }
+
+  function show(wanted) {
+    at = photos().findIndex(p => p.name === wanted);
+    name = wanted;
+    failed = null;
+    if (!box.isConnected) {
+      document.body.append(box);
+      box.append($('toasts')); // above the backdrop, or nobody sees them
+      box.showModal();
+      document.documentElement.classList.add('viewing');
+      shut.focus();
+    }
+    zoomTo(false); paint(); getFull();
+  }
+
+  function hide() {
+    if (!name) return;
+    const last = name;
+    name = null;
+    clearTimeout(later);
+    zoomTo(false);
+    img.removeAttribute('src');
+    document.body.append($('toasts'));
+    box.close();
+    box.remove();
+    document.documentElement.classList.remove('viewing');
+    closed(last);
+  }
+
+  function close() {
+    if (name && !leaving) { leaving = true; history.back(); }
+  }
+
+  function step(by) {
+    if (!name || !photos()[at + by]) return;
+    at += by;
+    name = photo().name;
+    failed = null;
+    history.replaceState({ photo: name }, '');
+    zoomTo(false); paint();
+    // flicking through does not fetch every picture on the way
+    clearTimeout(later);
+    later = setTimeout(getFull, 300);
+  }
+
+  function download() {
+    const data = name && album.full.get(photoKey(photo()));
+    if (!data) return;
+    const url = URL.createObjectURL(new Blob([Uint8Array.from(atob(data.slice(data.indexOf(',') + 1)), c => c.charCodeAt(0))], { type: 'image/jpeg' }));
+    h('a', { href: url, download: name }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  const keys = e => {
+    const arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    // a question asked on top of the picture has the keys to itself
+    if (!name || !arrow || e.altKey || e.ctrlKey || e.metaKey || document.querySelector('dialog[open]:not(.viewer)')) return;
+    e.preventDefault();
+    if (zoomed) stage.scrollBy(arrow[0] * 120, arrow[1] * 120);
+    else if (arrow[0]) step(arrow[0]);
   };
-  const load = async newest => {
-    const c = await act('camera', {});
-    if (!c || gone) return;
-    if (JSON.stringify(c.ways || []) !== others) {
-      others = JSON.stringify(c.ways || []);
+  const back = e => {
+    leaving = false;
+    const wanted = e.state && e.state.photo;
+    if (wanted && photos().some(p => p.name === wanted)) show(wanted);
+    else hide();
+  };
+  document.addEventListener('keydown', keys);
+  addEventListener('popstate', back);
+  // Escape; a browser that will not be refused closes the dialog, and history follows
+  box.addEventListener('cancel', e => { e.preventDefault(); close(); });
+  box.addEventListener('close', () => { if (name && !box.open) close(); });
+
+  stage.addEventListener('pointerdown', e => {
+    dragged = false;
+    press = e.isPrimary && e.button === 0 ? { x: e.clientX, y: e.clientY, left: stage.scrollLeft, top: stage.scrollTop, mouse: e.pointerType === 'mouse' } : null;
+    // the mouse drags the picture, not the scroll bars beside it
+    if (press && zoomed && press.mouse && e.target === img) { press.drags = true; e.preventDefault(); stage.setPointerCapture(e.pointerId); }
+  });
+  stage.addEventListener('pointermove', e => {
+    if (!press) return;
+    const dx = e.clientX - press.x, dy = e.clientY - press.y;
+    if (Math.hypot(dx, dy) > 8) dragged = true;
+    // a finger pans by itself, a mouse is helped
+    if (press.drags) stage.scrollTo(press.left - dx, press.top - dy);
+  });
+  stage.addEventListener('pointerup', e => {
+    if (!press) return;
+    const dx = e.clientX - press.x, dy = e.clientY - press.y, swipe = !press.mouse && !zoomed && Math.abs(dx) > 50 && Math.abs(dx) > 1.5 * Math.abs(dy);
+    press = null;
+    // with the page pinched larger a finger moves about it instead
+    if (swipe && !(window.visualViewport && visualViewport.scale > 1.05)) step(dx < 0 ? 1 : -1);
+  });
+  stage.addEventListener('pointercancel', () => { press = null; });
+  stage.addEventListener('click', e => {
+    if (dragged || !name) return;
+    if (zoomed) return zoomTo(false);
+    // the picture sits in the middle of its element, with bars beside it
+    const r = img.getBoundingClientRect(), shape = img.naturalWidth / img.naturalHeight;
+    const width = Math.min(r.width, r.height * shape), height = width / shape;
+    const x = (e.clientX - r.left - (r.width - width) / 2) / width, y = (e.clientY - r.top - (r.height - height) / 2) / height;
+    if (x >= 0 && x <= 1 && y >= 0 && y <= 1) zoomTo(true, [x, y]);
+  });
+
+  return {
+    get name() { return name; },
+    open(wanted) { history.pushState({ photo: wanted }, ''); show(wanted); },
+    // the list has changed: the picture may have moved in it, or be gone
+    sync() {
+      if (!name) return;
+      const found = photos().findIndex(p => p.name === name);
+      if (found < 0) {
+        if (!photos().length) return close();
+        at = Math.min(at, photos().length - 1);
+        name = photo().name;
+        history.replaceState({ photo: name }, '');
+        zoomTo(false);
+      } else at = found;
+      paint(); getFull();
+    },
+    leave() {
+      document.removeEventListener('keydown', keys);
+      removeEventListener('popstate', back);
+      hide();
+    },
+  };
+}
+
+PAGES.camera = root => {
+  const shoot = h('button.primary', { onclick: () => take() }, T('Снять', 'Take a photo'));
+  const buttons = h('div.row', shoot);
+  const note = h('div'), wall = h('div.wall');
+  const seconds = h('span', { 'aria-hidden': 'true' });
+  const coming = h('div.shot.coming', h('div', h('span', T('Снимаю…', 'Taking…')), ' ', seconds));
+  const tiles = new Map(), days = new Map(), near = new Set();
+  let ways = '[]', gone = false, asked = 0, pending = 0, busy = 0, clock = null;
+  const way = p => ((album.list.ways || []).find(w => p.name.endsWith('-' + w.id + '.jpg')) || { label: '' }).label;
+
+  const view = photoViewer({
+    // Forward can ask for a picture before the first listing is here
+    photos: () => (album.list ? album.list.photos : []),
+    label: way,
+    remove: name => act('camera_delete', { name }, T('Снимок удалён', 'Photo deleted'), () => {
+      if (!album.list) return;
+      album.list = { ...album.list, photos: album.list.photos.filter(p => p.name !== name) };
+      if (!gone) { render(); load(); }
+    }),
+    closed: name => {
+      if (gone) return;
+      const tile = [...tiles.values()].find(t => t.photo === name);
+      if (tile) { tile.open.focus({ preventScroll: true }); tile.scrollIntoView({ block: 'nearest' }); }
+      pump();
+    },
+  });
+
+  // Small pictures: only those near the screen, two at a time, none under an open one. The link to the phone
+  // carries everything else too.
+  const watch = new IntersectionObserver(seen => {
+    for (const e of seen) e.isIntersecting ? near.add(e.target) : near.delete(e.target);
+    pump();
+  }, { rootMargin: '300px 0px' });
+  function pump() {
+    while (!gone && !view.name && busy < 2 && near.size) {
+      const tile = near.values().next().value;
+      near.delete(tile);
+      watch.unobserve(tile);
+      busy++;
+      fetchSmall(tile).finally(() => { busy--; pump(); });
+    }
+  }
+  async function fetchSmall(tile) {
+    try {
+      const { jpeg } = await call('camera_thumb', { name: tile.photo });
+      album.small.set(tile.key, asImage(jpeg));
+      tile.img.src = asImage(jpeg);
+    } catch (e) {
+      if (!gone) trouble(tile, e.message);
+    }
+  }
+  // A picture that did not come says so. A lost link is tried again with the next listing; anything else once more
+  // (the file may have been half copied), then only when asked.
+  function trouble(tile, message) {
+    tile.lost = lostLink(message);
+    if (!tile.lost) tile.tries++;
+    tile.append(h('div.trouble', h('span', T('Не загрузилось', 'Did not load')),
+      h('button.small', { title: cameraSays(message), onclick: () => { tile.open.focus(); again(tile); } }, T('Повторить', 'Retry'))));
+  }
+  // watched anew: the observer then says at once whether it is near
+  function again(tile) {
+    tile.querySelector('.trouble').remove();
+    watch.observe(tile);
+  }
+
+  const shape = (node, p) => node.style.setProperty('--ar', p && p.width ? (p.width / p.height).toFixed(4) : '1.3333');
+  function tileFor(p) {
+    const key = photoKey(p);
+    if (tiles.has(key)) return tiles.get(key);
+    const img = h('img', { alt: '' }), sabre = /-sabre\.jpg$/.test(p.name);
+    const open = h('button.open', {
+      'aria-label': [T('Снимок ', 'Photo ') + fullWhen(p.time), bytes(p.size), sabre && 'Sabre'].filter(Boolean).join(', '),
+      onclick: () => view.open(p.name),
+    }, img);
+    const tile = h('div.shot', open, sabre && h('span.mark', { 'aria-hidden': 'true' }, 'Sabre'));
+    Object.assign(tile, { key, photo: p.name, img, open, tries: 0, lost: false });
+    shape(tile, p);
+    if (album.small.has(key)) img.src = album.small.get(key);
+    else watch.observe(tile);
+    tiles.set(key, tile);
+    return tile;
+  }
+
+  function render() {
+    const c = album.list;
+    for (const b of buttons.children) b.disabled = !!album.taking || !(c && c.installed);
+    if (album.taking && !clock) {
+      const count = () => { seconds.textContent = Math.round((Date.now() - album.taking) / 1000) + T(' с', ' s'); };
+      count();
+      clock = setInterval(() => album.taking && count(), 1000);
+    } else if (!album.taking) {
+      clearInterval(clock);
+      clock = null;
+    }
+    if (!c) return;
+    if (JSON.stringify(c.ways || []) !== ways) {
+      ways = JSON.stringify(c.ways || []);
       fill(buttons, shoot, (c.ways || []).map(w => {
-        const b = h('button', { onclick: () => take(b, w) }, T('Снять с ', 'Take with ') + w.label);
+        const b = h('button', { onclick: () => take(w), disabled: !!album.taking || !c.installed }, T('Снять с ', 'Take with ') + w.label);
         return b;
       }));
     }
-    for (const b of buttons.children) b.disabled = !c.installed;
-    fill(list, !c.installed ? h('p.muted', reason('the camera program is not installed'))
-      : !c.photos.length ? h('p.muted', T('Снимков пока нет', 'No photos yet'))
-        : table([T('Снят', 'Taken'), T('Размер', 'Size'), ''], c.photos.map(p => h('tr', h('td', when(p.time), ' ', h('span.muted', ((c.ways || []).find(w => p.name.endsWith('-' + w.id + '.jpg')) || { label: '' }).label)), h('td.muted', bytes(p.size)),
-          h('td.actions', h('button.small', { onclick: () => open(p.name) }, T('Показать', 'Show')))))));
-    const first = newest || (!shown && c.photos[0] && c.photos[0].name);
-    if (first) await open(first);
-  };
-  const take = async (button, way) => {
-    const label = button.textContent;
-    for (const b of buttons.children) b.disabled = true;
-    const started = Date.now();
-    const count = () => { button.textContent = T('Снимаю… ', 'Taking… ') + Math.round((Date.now() - started) / 1000) + T(' с', ' s'); };
-    count();
-    const clock = setInterval(count, 1000);
-    try {
-      const r = await call('camera_shoot', way ? { way: way.id } : {});
-      if (way && !r.name.endsWith('-' + way.id + '.jpg')) toast(way.label + T(' не сработал, это обычный снимок', ' did not work, this is an ordinary photo'), true);
-      if (!gone) await load(r.name);
-    } catch (e) {
-      if (e.message !== 'cancelled') toast(reason(e.message), true);
+    const there = new Set(c.photos.map(photoKey));
+    for (const [key, tile] of tiles) {
+      if (there.has(key)) continue;
+      watch.unobserve(tile);
+      near.delete(tile);
+      tiles.delete(key);
+      album.small.delete(key);
     }
-    clearInterval(clock);
-    button.textContent = label;
-    for (const b of buttons.children) b.disabled = false;
-  };
-  fill(root, h('div.row.spread.pagehead', h('div', h('h1', T('Камера', 'Camera')), h('p.muted', T('Основная камера. Снимок занимает 15–30 секунд, в темноте дольше: телефон замеряет свет, снимает серию кадров и складывает их в один. В темноте держите его неподвижно. Нужны права админа.', 'The main camera. A photo takes 15 to 30 seconds, longer in the dark: the phone meters the light, takes a burst and merges it into one picture. Keep it still in the dark. Needs administrator rights.'))), buttons),
-    h('div.stack', panel(null, view), panel(T('Снимки на телефоне', 'Photos on the phone'), list)));
+    // by day, newest first; a picture being taken stands before them all
+    const groups = new Map();
+    const add = (time, node) => { const day = dayName(time); if (!groups.has(day)) groups.set(day, []); groups.get(day).push(node); };
+    if (album.taking) {
+      shape(coming, c.photos[0]);
+      add(album.taking / 1000, coming);
+    }
+    for (const p of c.photos) add(p.time, tileFor(p));
+    arrange(wall, [...groups].map(([day, nodes]) => {
+      if (!days.has(day)) days.set(day, h('section', h('h2', day), h('div.shots')));
+      arrange(days.get(day).lastChild, nodes);
+      return days.get(day);
+    }));
+    fill(note, !c.installed && h('p.muted', T('На телефоне нет программы съёмки. Своя кладётся в /opt/phone-camera/photo.sh: что она должна делать, написано в README панели.',
+      'The phone has no camera program. Put one at /opt/phone-camera/photo.sh; the panel’s README says what it has to do.')),
+      c.installed && !c.photos.length && !album.taking && h('div.panel.nothing', h('h2', T('Снимков пока нет', 'No photos yet')),
+        h('p.muted', T('Первый сделает кнопка «Снять». Снимки с клавиш телефона появляются здесь сами.', '“Take a photo” makes the first one. Pictures taken with the phone’s own keys turn up here by themselves.'))));
+    view.sync();
+  }
+
+  // Only the answer to the last question counts: one asked before a delete would bring the photo back.
+  async function load() {
+    const turn = ++asked;
+    pending++;
+    try {
+      const c = await call('camera');
+      if (gone || turn !== asked) return;
+      album.list = c;
+      render();
+      for (const tile of tiles.values()) if (tile.querySelector('.trouble') && (tile.lost || tile.tries < 2)) again(tile);
+    } catch (e) {
+      if (gone || turn !== asked) return;
+      render();
+      if (!album.list) fill(note, h('p.bad-text', cameraSays(e.message)), h('button', { onclick: () => { fill(note, loading()); load(); } }, T('Повторить', 'Retry')));
+    } finally {
+      pending--;
+    }
+  }
+
+  async function take(w) {
+    album.taking = Date.now();
+    render();
+    try {
+      const r = await call('camera_shoot', w ? { way: w.id } : {});
+      if (w && !r.name.endsWith('-' + w.id + '.jpg')) toast(w.label + T(' не сработал, это обычный снимок', ' did not work, this is an ordinary photo'), true);
+    } catch (e) {
+      if (e.message !== 'cancelled' && !(e instanceof Unauthorised)) toast(cameraSays(e.message), true);
+    }
+    album.taking = null;
+    // the placeholder stays until the new list is here, on this page or the one opened since
+    if (album.done) album.done();
+  }
+
+  // pictures taken with the phone's keys turn up by themselves, while somebody is looking
+  const look = () => { if (!document.hidden && !pending) load(); };
+  const timer = setInterval(look, 10000);
+  document.addEventListener('visibilitychange', look);
+  album.done = load;
+  // a reload with a picture open leaves its history entry behind
+  if (history.state && history.state.photo) history.back();
+
+  fill(root, h('div.row.spread.pagehead', h('div', h('h1', T('Камера', 'Camera')), h('p.muted', T('Снимок занимает 15–30 секунд, в темноте дольше; всё это время телефону нужно лежать неподвижно. Нужны права админа.', 'A photo takes 15 to 30 seconds, longer in the dark; the phone has to keep still meanwhile. Needs administrator rights.'))), buttons),
+    note, wall);
+  if (album.list) render();
+  else { fill(note, loading()); render(); }
   load();
-  return { leave() { gone = true; } };
+  return {
+    leave() {
+      gone = true;
+      album.done = null;
+      clearInterval(timer);
+      clearInterval(clock);
+      document.removeEventListener('visibilitychange', look);
+      watch.disconnect();
+      view.leave();
+    },
+  };
 };
 
 // -- navigation ---------------------------------------------------------------

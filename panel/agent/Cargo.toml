@@ -11,3 +11,5 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 base64 = "0.22"
 getrandom = "0.2"
 libc = "0.2"
+jpeg-decoder = { version = "0.3", default-features = false }
+jpeg-encoder = "0.7"

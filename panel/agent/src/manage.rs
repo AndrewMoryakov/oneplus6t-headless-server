@@ -3,13 +3,21 @@ use crate::live::{forget_failed, forget_wifi, nosuspend_path, uname};
 use crate::util::*;
 use serde_json::{json, Map, Value};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 // Losing any of these can cut the only way into a phone with a dead screen.
-const PROTECTED_UNITS: &str = r"^(sshd|usb-ncm|NetworkManager|wpa_supplicant|rmtfs|tqftpserv|pd-mapper|nftables|dbus.*|systemd-.*|user@.*)(\.service)?$";
+pub const PROTECTED_UNITS: &str = r"^(sshd|usb-ncm|NetworkManager|wpa_supplicant|rmtfs|tqftpserv|pd-mapper|nftables|dbus.*|systemd-.*|user@.*)(\.service)?$";
+/// The motion sensor processor: a second start in one boot froze the phone for good, so starting asks as well.
+pub const ONCE_UNITS: &str = r"^(phone-sensors|hexagonrpcd.*)(\.service)?$";
+/// Without these the phone does not start, or cannot be reached any more.
+const VITAL_PACKAGES: &str = r"^(linux-.*|device-.*|soc-.*|firmware-.*|linux-firmware.*|postmarketos-base.*|postmarketos-(mkinitfs|initramfs).*|boot-deploy|alpine-base.*|apk-tools|busybox.*|musl|openssh.*|sudo.*|doas.*|networkmanager.*|wpa_supplicant.*|nftables.*|systemd.*|dbus.*|rmtfs.*|tqftpserv.*|pd-mapper.*|qrtr.*|hexagonrpc.*)$";
+const PACKAGE: &str = r"^[A-Za-z0-9_+][A-Za-z0-9_.+-]*$";
+/// Taking the ported camera driver out crashes the kernel.
+const PINNED_MODULES: &str = r"^(spectra_camera|camovl)$";
 const PROTECTED_MODULES: &str = r"^(libcomposite|usb_f_.*|u_ether|ath10k.*|mac80211|cfg80211|qcom.*|ufs.*|phy_qcom.*|dwc3.*)$";
 
 const PERSIST: [(&str, &str); 4] = [
@@ -70,7 +78,9 @@ pub fn service_action(params: &Value) -> R {
     if !["start", "stop", "restart", "enable", "disable", "mask", "unmask"].contains(&action.as_str()) {
         return Err("unknown action".into());
     }
-    if ["stop", "disable", "mask", "restart"].contains(&action.as_str()) && re(PROTECTED_UNITS).is_match(&unit) {
+    if ["stop", "disable", "mask", "restart"].contains(&action.as_str()) && re(PROTECTED_UNITS).is_match(&unit)
+        || re(ONCE_UNITS).is_match(&unit)
+    {
         confirmed(params, &unit, "access")?;
     }
     check(&["systemctl", &action, "--", &unit], 60)?;
@@ -402,6 +412,9 @@ pub fn kernel_set(params: &Value) -> R {
             if !re(r"^[A-Za-z0-9_-]+$").is_match(&target) || target.starts_with('-') {
                 return Err("bad module name".into());
             }
+            if kind == "module_unload" && re(PINNED_MODULES).is_match(&target.replace('-', "_")) {
+                return Err(format!("{target} stays loaded: unloading it crashes the kernel, use a reboot"));
+            }
             if kind != "module_load" && re(PROTECTED_MODULES).is_match(&target.replace('-', "_")) {
                 confirmed(params, &target, "access")?;
             }
@@ -538,7 +551,7 @@ pub fn packages(params: &Value) -> R {
             version.captures(full).map(|m| json!({"name": &m[1], "version": &m[2], "description": description}))
         }).collect()));
     }
-    let installed = run(&["apk", "list", "--installed"], 40)?;
+    let installed = run(&["apk", "list", "--no-network", "--installed"], 40)?;
     let entry = re(r"^(.*?)-(\d[^-\s]*-r\d+)\s");
     let wanted = query.to_lowercase();
     let mut rows: Vec<(String, String)> = installed.out.lines()
@@ -549,17 +562,44 @@ pub fn packages(params: &Value) -> R {
     Ok(Value::Array(rows.into_iter().take(1000).map(|r| json!({"name": r.0, "version": r.1})).collect()))
 }
 
+/// Everything apk would remove together with a package.
+fn would_go(name: &str) -> R<Vec<String>> {
+    Ok(purged(&check(&["apk", "del", "--no-network", "--simulate", "--no-interactive", name], 60)?))
+}
+
+fn purged(plan: &str) -> Vec<String> {
+    let line = re(r"^\(\s*\d+/\d+\) Purging (\S+) \(");
+    plan.lines().filter_map(|l| line.captures(l.trim()).map(|c| c[1].to_string())).collect()
+}
+
 pub fn package_action(params: &Value) -> R {
     need_root()?;
     let (action, name) = (s(params, "action"), s(params, "name"));
     match action.as_str() {
         "update" => Ok(json!({"output": check(&["apk", "update"], 180)?})),
         "upgradable" => Ok(json!({"output": check(&["apk", "list", "--upgradable"], 180)?})),
-        "add" | "del" if re(r"^[A-Za-z0-9_+][A-Za-z0-9_.+-]*$").is_match(&name) => {
+        // what would go together with a package, shown before the question
+        "plan" if re(PACKAGE).is_match(&name) => Ok(json!(would_go(&name)?)),
+        "add" | "del" if re(PACKAGE).is_match(&name) => {
             if action == "del" {
+                let vital: Vec<String> = would_go(&name)?.into_iter().filter(|p| re(VITAL_PACKAGES).is_match(p)).collect();
+                if !vital.is_empty() {
+                    return Err(format!("not removed, the phone needs what would go with it: {}", vital.join(", ")));
+                }
                 confirmed(params, &name, "careful")?;
             }
-            Ok(json!({"output": tail(&check(&["apk", &action, "--no-interactive", &name], 300)?, 2000)}))
+            // removing needs nothing from the mirrors, and a silent one would hold it up
+            let mut args = vec!["apk", &action, "--no-interactive"];
+            if action == "del" {
+                args.push("--no-network");
+            }
+            args.push(&name);
+            let ran = watched(in_unit("/root", &args)?, 300)?;
+            match ran.code {
+                Some(0) => Ok(json!({"output": tail(&ran.output, 2000)})),
+                Some(code) => Err(if ran.output.trim().is_empty() { format!("exit {code}") } else { tail(ran.output.trim(), 600) }),
+                None => Err("still changing packages, this is never stopped half-way: look again in some minutes".into()),
+            }
         }
         _ => Err("bad request".into()),
     }
@@ -570,6 +610,9 @@ pub fn power_action(params: &Value) -> R {
     let action = s(params, "action");
     if action != "reboot" && action != "poweroff" {
         return Err("unknown action".into());
+    }
+    if packages_busy() {
+        return Err("still changing packages, no restart in the middle of that: look again in some minutes".into());
     }
     confirmed(params, &action, "power")?;
     check(&["systemd-run", "--on-active=2", "systemctl", &action], 60)?;
@@ -582,36 +625,85 @@ pub fn whoami(_: &Value) -> R {
 
 // -- commands, finding the phone ----------------------------------------------
 
-pub fn run_command(params: &Value) -> R {
-    let command = s(params, "command").trim().to_string();
-    if command.is_empty() || command.chars().count() > 4000 {
-        return Err("type a command".into());
+/// apk or one of its scripts is at work in this group of processes. Killed in the middle it leaves half-installed
+/// packages or a half-written start image, and this phone has no screen to repair that.
+const PACKAGES_UNIT: &str = "phone-panel-packages.service";
+
+/// Something is changing packages in the unit made for that.
+fn packages_busy() -> bool {
+    run(&["systemctl", "is-active", "--quiet", PACKAGES_UNIT], 10).is_ok_and(|r| r.code == 0)
+}
+
+fn unit_changes_packages() -> bool {
+    text(format!("/sys/fs/cgroup/system.slice/{PACKAGES_UNIT}/cgroup.procs")).lines()
+        .any(|pid| ["apk", "mkinitfs", "boot-deploy"].contains(&text(format!("/proc/{pid}/comm")).trim()))
+}
+
+/// A command in a unit of its own: this system kills everything a session has started when the session ends, and a
+/// package change must outlive a lost link or a restarted panel. Its output goes straight to the file it is given.
+fn in_unit(home: &str, args: &[&str]) -> R<Command> {
+    if packages_busy() {
+        return Err("still changing packages, one change at a time: look again in some minutes".into());
     }
-    let home_dir = if is_root() { "/root" } else { home() };
+    let mut command = Command::new("systemd-run");
+    command.args(["--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no", "--unit", PACKAGES_UNIT,
+        "--description", "Package change asked for in the phone panel", "--property", "TimeoutStopSec=10min",
+        "--setenv", "LC_ALL=C.UTF-8", "--setenv", "TERM=dumb", "--setenv", "PAGER=cat", "--setenv", "SYSTEMD_PAGER="]);
+    command.arg("--setenv").arg(format!("HOME={home}")).arg(format!("--working-directory={home}")).arg("--").args(args);
+    Ok(command)
+}
+
+/// A command line that may change packages or the start image.
+fn about_packages(line: &str) -> bool {
+    re(r"(^|[^\w.-])(apk|mkinitfs|boot-deploy)($|[^\w.-])").is_match(line)
+}
+
+fn changes_packages(group: u32) -> bool {
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|e| {
+        // PID (NAME) STATE PARENT GROUP ...
+        let stat = text(e.path().join("stat"));
+        let Some((head, rest)) = stat.rsplit_once(')') else { return false };
+        head.ends_with("(apk") && rest.split_whitespace().nth(2).and_then(|g| g.parse().ok()) == Some(group)
+    })
+}
+
+/// How a command ended; without a code it is still running and was left alone.
+struct Ran { code: Option<i32>, output: String, cut: bool, late: bool }
+
+/// Its output goes to a file, so it can go on when nobody listens any more. After the time limit it is killed with
+/// everything it started, except while packages are being changed.
+fn watched(mut command: Command, seconds: u64) -> R<Ran> {
     let temp = format!("/tmp/pp-out.{}.{}", std::process::id(), u64::from_le_bytes(random::<8>()?));
     let mut output = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)
         .open(&temp).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&temp); // the open file is enough
-    let copy = || output.try_clone().map_err(|e| e.to_string());
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", &command])
-        .env("LC_ALL", "C.UTF-8").env("SYSTEMD_PAGER", "").env("PAGER", "cat")
-        .env("HOME", home_dir).env("TERM", "dumb")
-        .current_dir(if std::path::Path::new(home_dir).is_dir() { home_dir } else { "/" })
+    // its own place in the file: moving ours must not move the command's
+    let copy = || std::fs::OpenOptions::new().append(true).open(format!("/proc/self/fd/{}", output.as_raw_fd())).map_err(|e| e.to_string());
+    let mut child = command
+        .env("LC_ALL", "C.UTF-8")
         .stdin(Stdio::null()) // the agent's own stdin carries the panel's requests
         .stdout(copy()?).stderr(copy()?)
         .process_group(0)
         .spawn().map_err(|e| e.to_string())?;
     let started = Instant::now();
     let mut late = false;
-    let status = loop {
+    let code = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            break status;
+            break Some(status.code().unwrap_or(-9));
         }
-        if started.elapsed() > Duration::from_secs(60) {
+        if started.elapsed() > Duration::from_secs(seconds) {
             late = true;
+            // a line that only looks like a package change must not run for ever either
+            let unit = packages_busy();
+            if changes_packages(child.id()) || unit && unit_changes_packages() {
+                std::thread::spawn(move || child.wait());
+                break None;
+            }
+            if unit {
+                let _ = run(&["systemctl", "kill", "--signal=KILL", PACKAGES_UNIT], 10);
+            }
             unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
-            break child.wait().map_err(|e| e.to_string())?;
+            break Some(child.wait().map_err(|e| e.to_string())?.code().unwrap_or(-9));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -619,8 +711,28 @@ pub fn run_command(params: &Value) -> R {
     output.seek(SeekFrom::Start(size.saturating_sub(20000))).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     output.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    Ok(json!({"code": status.code().unwrap_or(-9), "output": String::from_utf8_lossy(&bytes),
-        "cut": size > 20000, "timed_out": late, "root": is_root()}))
+    Ok(Ran { code, output: String::from_utf8_lossy(&bytes).into_owned(), cut: size > 20000, late })
+}
+
+pub fn run_command(params: &Value) -> R {
+    let line = s(params, "command").trim().to_string();
+    if line.is_empty() || line.chars().count() > 4000 {
+        return Err("type a command".into());
+    }
+    let home_dir = if is_root() { "/root" } else { home() };
+    let mut command = if is_root() && about_packages(&line) {
+        in_unit(home_dir, &["/bin/sh", "-c", &line])?
+    } else {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", &line]);
+        shell
+    };
+    command.env("SYSTEMD_PAGER", "").env("PAGER", "cat")
+        .env("HOME", home_dir).env("TERM", "dumb")
+        .current_dir(if std::path::Path::new(home_dir).is_dir() { home_dir } else { "/" });
+    let ran = watched(command, 60)?;
+    Ok(json!({"code": ran.code, "output": ran.output, "cut": ran.cut, "running": ran.code.is_none(),
+        "timed_out": ran.late && ran.code.is_some(), "root": is_root()}))
 }
 
 /// Play a sound, and blink the flash when the rights allow it.
@@ -669,6 +781,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_removal_plan_is_read_and_vital_packages_are_known() {
+        // apk pads the numbers of a long list
+        let plan = "(  1/300) Purging imv (4.5.0-r3)\n(2/3) Purging networkmanager-wifi (1.52-r0)\n  Executing busybox-1.37.0-r32.trigger\n(3/3) Purging libheif (1.0-r0)\nOK: 1 MiB";
+        let gone = purged(plan);
+        assert_eq!(gone, ["imv", "networkmanager-wifi", "libheif"]);
+        for line in ["apk upgrade", "cd /tmp; /sbin/apk add x", "sudo apk del y", "mkinitfs"] { assert!(about_packages(line), "{line}"); }
+        for line in ["ls game.apk", "df -h", "cat /var/log/apk.log", "ls /etc/apk-old"] { assert!(!about_packages(line), "{line}"); }
+        let vital = re(VITAL_PACKAGES);
+        assert_eq!(gone.iter().filter(|p| vital.is_match(p)).count(), 1);
+        for name in ["linux-postmarketos-qcom-sdm845", "device-oneplus-fajita", "openssh-server-pam", "rmtfs-systemd", "sudo-rs"] { assert!(vital.is_match(name), "{name}"); }
+        for name in ["imv", "iw", "linux-pam-docs-x", "muslim-times"] { assert_eq!(vital.is_match(name), name.starts_with("linux-"), "{name}"); }
+    }
+
+    #[test]
+    fn a_command_is_stopped_in_time_unless_it_changes_packages() {
+        let shell = |line: &str| { let mut c = Command::new("/bin/sh"); c.args(["-c", line]); c };
+        let ran = watched(shell("echo one; echo two >&2; exit 3"), 5).unwrap();
+        assert_eq!((ran.code, ran.output.as_str(), ran.late), (Some(3), "one\ntwo\n", false));
+        let ran = watched(shell("echo begun; sleep 30; echo never"), 1).unwrap();
+        assert_eq!((ran.code, ran.output.as_str(), ran.late), (Some(-9), "begun\n", true));
+        // anything called apk will do
+        let dir = std::env::temp_dir().join(format!("pp-apk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (apk, done) = (dir.join("apk"), dir.join("done"));
+        std::fs::write(&apk, "#!/bin/sh\nsleep 2\n").unwrap();
+        std::fs::set_permissions(&apk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ran = watched(shell(&format!("echo begun; {}; echo finished > {}", apk.display(), done.display())), 1).unwrap();
+        assert_eq!((ran.code, ran.output.as_str(), ran.late), (None, "begun\n", true));
+        std::thread::sleep(Duration::from_secs(2));
+        let finished = done.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(finished, "it was stopped half-way");
+    }
+
+    #[test]
     fn saved_lines_replace_only_their_own_setting() {
         let old = "# written by phone-panel\nvm.swappiness = 10\nvm.swappiness_x = 1\n";
         let new = keep_lines(old, "vm.swappiness ", Some("vm.swappiness = 20")).unwrap();
@@ -682,7 +829,10 @@ mod tests {
     fn protected_names() {
         assert!(re(PROTECTED_UNITS).is_match("sshd.service"));
         assert!(!re(PROTECTED_UNITS).is_match("chronyd.service"));
+        assert!(re(ONCE_UNITS).is_match("phone-sensors.service") && re(ONCE_UNITS).is_match("hexagonrpcd-sdsp"));
+        assert!(!re(ONCE_UNITS).is_match("phone-sensors-start.timer"));
         assert!(re(PROTECTED_MODULES).is_match("ath10k_snoc"));
+        assert!(re(PINNED_MODULES).is_match("spectra_camera") && !re(PINNED_MODULES).is_match("qcom_camss"));
         assert!(valid_unit("-x.service").is_err());
         assert!(valid_unit("a.service").is_ok());
     }

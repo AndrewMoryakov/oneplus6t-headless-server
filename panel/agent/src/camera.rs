@@ -1,19 +1,26 @@
 //! Photos. The phone needs its own program for this: /opt/phone-camera/photo.sh takes one picture, puts it
 //! into photos/ beside itself and ends with a line "photo FILE" or "error: REASON". If it can take pictures in other
 //! ways too, a file "ways" beside it lists them, a line each: "ID LABEL". The ID becomes the program's second argument.
-use crate::util::{confirmed, need_root, re, run, s, tail, R};
+//! The page shows the photos as a grid of small pictures, see thumbs.rs.
+use crate::thumbs;
+use crate::util::{confirmed, home, need_root, re, run, s, tail, R};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 const PROGRAM: &str = "/opt/phone-camera/photo.sh";
 const PHOTOS: &str = "/opt/phone-camera/photos";
 const WAYS: &str = "/opt/phone-camera/ways";
 /// a picture travels in one answer, so a stray huge file must not
-const LARGEST: u64 = 24 << 20;
+pub const LARGEST: u64 = 24 << 20;
+/// width and height already read from the headers, by the name the small picture is kept under
+static SIZES: LazyLock<Mutex<HashMap<String, (u16, u16)>>> = LazyLock::new(Default::default);
 
-fn valid_name(name: &str) -> R<PathBuf> {
+pub fn valid_name(name: &str) -> R<PathBuf> {
     if !re(r"^[A-Za-z0-9_-]{1,80}\.jpg$").is_match(name) {
         return Err("no such photo".into());
     }
@@ -27,14 +34,37 @@ fn ways() -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn camera(_: &Value) -> R {
-    let mut photos: Vec<Value> = std::fs::read_dir(PHOTOS).into_iter().flatten().flatten()
+/// The photos there are, newest first. A link is not one.
+fn shots(dir: &Path) -> std::io::Result<Vec<(String, Metadata)>> {
+    let mut shots: Vec<_> = std::fs::read_dir(dir)?.flatten()
         .filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok()?)))
         .filter(|(name, meta)| meta.is_file() && valid_name(name).is_ok())
-        .map(|(name, meta)| json!({"name": name, "size": meta.len(), "time": meta.mtime()}))
         .collect();
-    photos.sort_by_key(|p| -p["time"].as_i64().unwrap_or(0));
-    photos.truncate(200);
+    shots.sort_by(|a, b| (b.1.mtime(), &b.0).cmp(&(a.1.mtime(), &a.0)));
+    shots.truncate(200);
+    Ok(shots)
+}
+
+pub fn camera(_: &Value) -> R {
+    let found = shots(Path::new(PHOTOS));
+    // photos also go by other hands than the page's; not when the folder could not be read
+    if let (Ok(found), Some(home)) = (&found, thumbs::keeper()) {
+        thumbs::sweep(home, &found.iter().map(|(name, meta)| thumbs::key(name, meta)).collect());
+    }
+    let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    if sizes.len() > 1000 {
+        sizes.clear();
+    }
+    let photos: Vec<Value> = found.unwrap_or_default().iter().map(|(name, meta)| {
+        let mut photo = json!({"name": name, "size": meta.len(), "time": meta.mtime()});
+        let key = thumbs::key(name, meta);
+        if let Some((width, height)) = sizes.get(&key).copied().or_else(|| thumbs::dimensions(&Path::new(PHOTOS).join(name))) {
+            sizes.insert(key, (width, height));
+            photo["width"] = json!(width);
+            photo["height"] = json!(height);
+        }
+        photo
+    }).collect();
     Ok(json!({"installed": Path::new(PROGRAM).is_file(), "photos": photos,
         "ways": ways().iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>()}))
 }
@@ -70,12 +100,19 @@ pub fn camera_photo(params: &Value) -> R {
     Ok(json!({"jpeg": STANDARD.encode(std::fs::read(path).map_err(|e| e.to_string())?)}))
 }
 
+pub fn camera_thumb(params: &Value) -> R {
+    let jpeg = thumbs::small(Path::new(PHOTOS), &s(params, "name"), thumbs::keeper())?;
+    Ok(json!({"jpeg": STANDARD.encode(jpeg)}))
+}
+
 pub fn camera_delete(params: &Value) -> R {
     need_root()?;
     let name = s(params, "name");
     let path = valid_name(&name)?;
     confirmed(params, &name, "careful")?;
     std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    // its small picture goes with it
+    thumbs::forget(Path::new(home()), &name);
     Ok(json!(true))
 }
 
@@ -89,5 +126,20 @@ mod tests {
         for bad in ["", "../x.jpg", "a/b.jpg", ".jpg", "x.png", "x.jpg\n", "x.jpg.sh"] {
             assert!(valid_name(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_list_is_newest_first_and_holds_photos_only() {
+        let dir = std::env::temp_dir().join(format!("pp-list-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder.jpg")).unwrap();
+        for (name, age) in [("old.jpg", 100), ("new.jpg", 1), ("notes.txt", 0)] {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        }
+        std::os::unix::fs::symlink(dir.join("new.jpg"), dir.join("link.jpg")).unwrap();
+        let found: Vec<String> = shots(&dir).unwrap().into_iter().map(|p| p.0).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, ["new.jpg", "old.jpg"]);
+        assert!(shots(&dir).is_err());
     }
 }

@@ -217,6 +217,7 @@ pub fn metrics(_: &Value) -> R {
         "chargers": chargers,
         "net": net_rates(),
         "wifi": wifi_now()?,
+        "mode": crate::modes::now(),
         "gpu": {"freq": gpu},
         "remoteproc": remoteproc,
         "pressure": pressure,
@@ -341,6 +342,12 @@ pub fn processes(_: &Value) -> R {
     Ok(Value::Array(rows.into_iter().take(80).map(|r| r.2).collect()))
 }
 
+/// The service a process runs in, from its /proc/PID/cgroup; empty for programs of a session.
+fn unit_of(cgroup: &str) -> String {
+    let last = cgroup.trim().rsplit('/').next().unwrap_or("");
+    if last.ends_with(".service") { last.to_string() } else { String::new() }
+}
+
 pub fn process_signal(params: &Value) -> R {
     let pid: i32 = s(params, "pid").parse().unwrap_or(0);
     let signal = match s(params, "signal").as_str() {
@@ -355,8 +362,15 @@ pub fn process_signal(params: &Value) -> R {
     if pid == std::process::id() as i32 || pid == unsafe { libc::getppid() } {
         return Err("that is the panel's own connection".into());
     }
+    // the service it belongs to decides, as on the Services page
+    let unit = unit_of(&text(format!("/proc/{pid}/cgroup")));
+    if !unit.is_empty() && run(&["systemctl", "show", "-p", "RefuseManualStop", "--value", "--", &unit], 10)?.out.trim() == "yes" {
+        return Err(format!("{unit} must not be stopped, its settings forbid it"));
+    }
     let cmd = cmdline(pid);
-    if cmd.contains("sshd") || cmd.contains("NetworkManager") {
+    if re(crate::manage::PROTECTED_UNITS).is_match(&unit) || re(crate::manage::ONCE_UNITS).is_match(&unit) {
+        confirmed(params, unit.trim_end_matches(".service"), "access")?;
+    } else if cmd.contains("sshd") || cmd.contains("NetworkManager") {
         confirmed(params, &pid.to_string(), "access")?;
     }
     if unsafe { libc::kill(pid, signal) } != 0 {
@@ -479,6 +493,13 @@ pub fn battery_history(params: &Value) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_known_by_its_service() {
+        assert_eq!(unit_of("0::/system.slice/rmtfs.service\n"), "rmtfs.service");
+        assert_eq!(unit_of("0::/user.slice/user-10000.slice/session-5.scope\n"), "");
+        assert!(re(crate::manage::PROTECTED_UNITS).is_match(&unit_of("0::/system.slice/wpa_supplicant.service\n")));
+    }
 
     #[test]
     fn thinning_keeps_both_ends() {

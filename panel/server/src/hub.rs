@@ -23,6 +23,7 @@ fn slow(method: &str) -> u64 {
     match method {
         "package_action" | "mirror_set" => 320,
         "camera_shoot" => 230,
+        "camera_thumb" => 40,
         "mirror_restore" => 200,
         "service_action" | "app_save" | "app_action" | "app_remove" => 100,
         "run_command" => 75,
@@ -389,8 +390,9 @@ impl Hub {
             if needs_proof {
                 self.prove_sign_in()?;
             }
-            // the root session is preferred while open: same methods, more access
-            method != "metrics" && method != "processes"
+            // the root session is preferred while open: same methods, more access. Small pictures
+            // are kept in the user's home, which only the user's own agent writes into
+            !matches!(method, "metrics" | "processes" | "camera_thumb")
         };
         let (channel, is_root) = match root {
             Some(root) if as_root => (root, true),
@@ -481,6 +483,7 @@ done
 
         hub.unlock("right", "a").unwrap();
         assert!(root("services", "a") && !root("services", "b"));
+        assert!(root("camera", "a") && !root("camera_thumb", "a"));
         assert!(hub.state(0, "a")["admin"].as_u64() > Some(0) && hub.state(0, "b")["admin"] == 0);
         // reading leaves the idle count alone, a change starts it again
         let used = lock(&hub.state).root_used;
