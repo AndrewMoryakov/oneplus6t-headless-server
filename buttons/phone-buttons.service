@@ -1,0 +1,13 @@
+[Unit]
+Description=Camera and volume on the phone's keys
+After=systemd-udev-settle.service
+
+[Service]
+ExecStart=/usr/local/bin/phone-buttons
+Restart=always
+RestartSec=3
+# the first picture after a boot starts things that must outlive this service
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

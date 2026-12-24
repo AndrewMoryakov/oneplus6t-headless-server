@@ -2,8 +2,8 @@
 
 My OnePlus 6T (`fajita`) has a dead screen. It now runs postmarketOS v26.06 and I
 use it as a small Linux server over USB and Wi-Fi. This repository holds only my
-own configuration: two services and one setup script. No OS sources, images or
-firmware.
+own configuration and programs: a setup script and a few services. No OS sources,
+images or firmware.
 
 What you get on top of the stock `sxmo-de-sway` image:
 
@@ -12,14 +12,25 @@ What you get on top of the stock `sxmo-de-sway` image:
 - a sound played three times after boot (`boot-beep`, the ALSA test sample),
   so you know it is up without a screen
 - no auto-suspend
-- modem services masked: no SIM, mobile data or calls. The `hexagonrpcd`
-  services are masked too, I have not checked what that does to the sensors
+- the `hexagonrpcd` services masked, I have not checked what that does to the
+  sensors, and `q6voiced`, so no voice calls
+- incoming connections from the mobile network dropped: its interface is not
+  called `wwan*` here, so the stock rule would leave SSH open. ModemManager sees
+  the modem; mobile data itself is not tried yet
 - Wi-Fi still works, the three services it needs are left on
 
 ## Web panel
 
 [`panel/`](panel/) is a web page for watching and configuring the phone from
 another device over SSH.
+
+## Keys and self-restart
+
+Two programs for the phone itself, installed by hand, `apply.sh` does not touch
+them:
+
+- [`buttons/`](buttons/): camera and volume on the phone's keys, with sounds
+- [`guard/`](guard/): restarts the phone when its disk or its radio hangs
 
 ## Prepare the image
 

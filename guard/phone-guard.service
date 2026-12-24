@@ -1,0 +1,12 @@
+[Unit]
+Description=Restart the phone when its disk or its radio is stuck
+After=NetworkManager.service
+
+[Service]
+ExecStart=/usr/local/bin/phone-guard
+Restart=always
+RestartSec=10
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

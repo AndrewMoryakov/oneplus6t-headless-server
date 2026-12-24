@@ -14,3 +14,4 @@ panel/config.json
 __pycache__/
 panel/first-pin
 panel/target/
+target/
