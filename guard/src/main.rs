@@ -5,10 +5,12 @@
 //!          can no longer scan. Being far from the router is not that: a scan works everywhere.
 //! A dead disk is answered at once with a kernel panic (kernel.panic restarts the phone), an orderly restart would wait
 //! for the disk. A dead radio first gets switched off and on, then an orderly restart, at most twice in a row.
+//! A radio that works on a phone without a network (a known Wi-Fi network is in sight and wlan0 is not on it, or the gateway
+//! that answered before has stopped) for ten minutes: Wi-Fi off and on, again only after half an hour. Only if Wi-Fi then stays off is it a dead radio.
 //! The main thread never touches the disk and starts no programs, everything that can get stuck runs beside it.
 //! Messages go to the kernel's log. With --report nothing is restarted. For tests GUARD_ROOT is put before /sys, /proc,
 //! /dev and /run, GUARD_STATE is the directory of the probe, GUARD_FAST divides all times, GUARD_PATH finds programs.
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -46,31 +48,43 @@ fn disk() {
     }
 }
 fn panic_now(why: &str) {
+    // without kernel.panic a panic leaves the phone standing there, stuck but answering is better than that
+    if read("/proc/sys/kernel/panic").as_deref() == Some("0") { return say(&format!("{why}: not restarting, the setting kernel.panic is missing")) }
     say(&format!("{why}: restarting through a kernel panic"));
     if setup().report { return say("only reporting, nothing is restarted") }
     let _ = std::fs::write(at("/proc/sysrq-trigger"), "c");
 }
 
-fn run(program: &str, args: &[&str]) -> Option<(bool, String)> {
+/// Whether it went well, and what the program complained about
+fn run(program: &str, args: &[&str]) -> Option<(bool, String)> { start(program, args, Stdio::null()) }
+/// The answer to a short question, nothing when it could not be asked or failed. Not for a scan: nobody empties the pipe
+/// while the program runs, a long answer would hang it and pass for a dead radio.
+fn ask(program: &str, args: &[&str]) -> Option<String> { start(program, args, Stdio::piped()).filter(|a| a.0).map(|a| a.1) }
+fn start(program: &str, args: &[&str], answer: Stdio) -> Option<(bool, String)> {
     let program = std::env::var("GUARD_PATH").map_or(program.to_owned(), |p| format!("{p}/{program}"));
-    let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().ok()?;
+    let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(answer).stderr(Stdio::piped()).spawn().ok()?;
     let begun = Instant::now();
     loop {
         match child.try_wait().ok()? {
             Some(status) => {
-                let mut text = String::new();
-                if let Some(mut e) = child.stderr.take() { let _ = std::io::Read::read_to_string(&mut e, &mut text); }
-                return Some((status.success(), text.trim().to_owned()));
+                let mut text = Vec::new();
+                match child.stdout.take().filter(|_| status.success()) {
+                    Some(mut o) => { let _ = o.read_to_end(&mut text); }
+                    None => if let Some(mut e) = child.stderr.take() { let _ = e.read_to_end(&mut text); }
+                }
+                return Some((status.success(), String::from_utf8_lossy(&text).trim().to_owned()));
             }
             None if begun.elapsed() > secs(40) => { let _ = child.kill(); std::thread::spawn(move || child.wait()); return Some((false, "no answer".into())) }
             None => std::thread::sleep(Duration::from_millis(100)),
         }
     }
 }
-enum Radio { Fine, Off, Dead(String) }
-/// Off: the owner switched it off. Quiet: neither connected nor receiving, which alone means nothing
+enum Radio { Fine, Unknown, Off, Dead(String) }
+/// Off: the owner switched it off. Quiet: neither connected nor receiving, which alone means nothing. Unknown: nothing learned
 fn radio(quiet: bool) -> Radio {
-    if blocked().is_some() { return if marked() { Radio::Dead("Wi-Fi does not come back on".into()) } else { Radio::Off } }
+    let off = blocked().is_some();
+    // left off by the repair for the network: not yet a reason to restart, the loop keeps switching it on
+    if off && !for_network() { return if marked() { Radio::Dead("Wi-Fi does not come back on".into()) } else { Radio::Off } }
     for i in 0..8 {
         if read(&format!("/sys/class/remoteproc/remoteproc{i}/name")).is_some_and(|n| n.starts_with("4080000")) {
             let state = read(&format!("/sys/class/remoteproc/remoteproc{i}/state")).unwrap_or_default();
@@ -78,11 +92,12 @@ fn radio(quiet: bool) -> Radio {
         }
     }
     if !std::path::Path::new(&at("/sys/class/net/wlan0")).exists() { return Radio::Dead("no wlan0".into()) }
+    if off { return Radio::Unknown }
     if !quiet { return Radio::Fine }
     match run("iw", &["dev", "wlan0", "scan"]) {
         None => Radio::Fine, // no iw: nothing can be said
         Some((true, _)) => Radio::Fine,
-        Some((false, e)) if e.contains("busy") => Radio::Fine,
+        Some((false, e)) if e.contains("busy") => Radio::Unknown, // somebody else is scanning: neither good nor bad news
         Some((false, e)) => Radio::Dead(format!("scan: {e}")),
     }
 }
@@ -90,12 +105,18 @@ fn blocked() -> Option<String> {
     (0..16).map(|i| format!("/sys/class/rfkill/rfkill{i}")).find(|r| read(&format!("{r}/type")).as_deref() == Some("wlan") && read(&format!("{r}/soft")).as_deref() == Some("1"))
 }
 /// Wi-Fi switched off by this program and not yet surely on again. Without the mark it would look like the owner's wish, and
-/// NetworkManager remembers "off" over a restart: the phone would never come back to the network.
+/// NetworkManager remembers "off" over a restart: the phone would never come back to the network. The mark says "network"
+/// when the repair for the network made it, and is empty after the one for the radio.
 fn mark() -> String { format!("{}/wifi-off", setup().state) }
 fn marked() -> bool { std::path::Path::new(&mark()).exists() }
-fn wifi_off() {
+/// The first ten minutes after the repair for the network. If Wi-Fi is not back by then, the phone is cut off: a dead radio
+fn for_network() -> bool {
+    std::fs::read_to_string(mark()).is_ok_and(|t| t == "network")
+        && std::fs::metadata(mark()).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().map_or(true, |e| e < secs(600)))
+}
+fn wifi_off(why: &str) {
     // no mark, no switching off
-    let kept = std::fs::File::create(mark()).and_then(|f| f.sync_all()).and_then(|_| std::fs::File::open(&setup().state)?.sync_all());
+    let kept = std::fs::File::create(mark()).and_then(|mut f| { f.write_all(why.as_bytes())?; f.sync_all() }).and_then(|_| std::fs::File::open(&setup().state)?.sync_all());
     if let Err(e) = kept { return say(&format!("radio: cannot keep a mark, Wi-Fi stays on: {e}")) }
     run("nmcli", &["radio", "wifi", "off"]);
 }
@@ -108,11 +129,44 @@ fn wifi_on() {
 fn shooting() -> bool {
     std::fs::File::open(at("/run/phone-photo.lock")).is_ok_and(|f| unsafe { flock(f.as_raw_fd(), 2 | 4) != 0 })
 }
+/// Names of the saved Wi-Fi networks
+fn saved() -> Vec<String> {
+    let list = ask("nmcli", &["-t", "-f", "UUID,TYPE", "connection", "show"]).unwrap_or_default();
+    list.lines().filter_map(|l| l.split_once(':')).filter(|(_, kind)| matches!(*kind, "802-11-wireless" | "wifi"))
+        .filter_map(|(id, _)| ask("nmcli", &["-e", "no", "-g", "802-11-wireless.ssid", "connection", "show", id])).filter(|name| !name.is_empty()).collect()
+}
+/// No network although there is one to be had: wlan0 is not on it while a saved one is in sight, or the gateway that
+/// answered before has stopped (some routers never answer). What cannot be asked counts as no.
+fn lost(answered: &mut String) -> bool {
+    let mut linked = read("/sys/class/net/wlan0/carrier").as_deref() == Some("1");
+    if linked {
+        let Some(addresses) = ask("busybox", &["ip", "-4", "addr", "show", "dev", "wlan0"]) else { return false };
+        linked = addresses.lines().any(|l| l.trim_start().starts_with("inet "));
+    }
+    if !linked {
+        let known = saved();
+        return !known.is_empty() && ask("nmcli", &["-t", "-e", "no", "-f", "SSID", "device", "wifi", "list", "ifname", "wlan0"])
+            .is_some_and(|seen| seen.lines().any(|s| known.iter().any(|k| k == s.trim())));
+    }
+    let routes = ask("busybox", &["ip", "-4", "route", "show"]).unwrap_or_default();
+    let gateway = routes.lines().find_map(|l| match l.split_whitespace().collect::<Vec<_>>()[..] {
+        ["default", "via", gateway, "dev", "wlan0", ..] => Some(gateway),
+        _ => None,
+    });
+    let Some(gateway) = gateway else { return false };
+    match run("busybox", &["ping", "-c", "3", "-W", "5", "-I", "wlan0", gateway]) {
+        Some((true, _)) => { *answered = gateway.to_owned(); false }
+        Some((false, _)) => *answered == gateway && !saved().is_empty(),
+        None => false,
+    }
+}
 fn radio_watch() {
     let counter = format!("{}/restarts", setup().state);
     let mut restarts: u32 = std::fs::read_to_string(&counter).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
     let (mut packets, mut heard, mut bad, mut fine_since) = (String::new(), Instant::now(), 0, Instant::now());
     let (mut repaired, mut given_up) = (false, false);
+    // for the network: since when there has been none, when Wi-Fi was last switched for that, the gateway that answered
+    let (mut gone, mut switched, mut answered) = (None::<Instant>, None::<Instant>, String::new());
     // the radio comes up some time after the start, and whoever has to stop this program gets time to do so
     std::thread::sleep(secs(30));
     if marked() { say("radio: Wi-Fi was left off by the last repair, switching it on"); wifi_on() }
@@ -125,6 +179,7 @@ fn radio_watch() {
         packets = p;
         match radio(heard.elapsed() > secs(300)) {
             Radio::Dead(why) => {
+                gone = None;
                 bad += 1;
                 fine_since = Instant::now();
                 if bad == 1 || bad % 60 == 0 { say(&format!("radio: {why}")) }
@@ -132,7 +187,7 @@ fn radio_watch() {
                 if !repaired {
                     repaired = true;
                     say("radio: switching Wi-Fi off and on");
-                    if !setup().report { wifi_off(); std::thread::sleep(secs(5)); if marked() { wifi_on() } }
+                    if !setup().report { wifi_off(""); std::thread::sleep(secs(5)); if marked() { wifi_on() } }
                     bad = 1;
                     continue;
                 }
@@ -147,10 +202,20 @@ fn radio_watch() {
                 std::thread::sleep(secs(240));
                 panic_now("the orderly restart did not come");
             }
-            _ => {
+            Radio::Unknown => {}
+            found => {
                 if bad > 0 { say("radio: works again") }
                 (bad, repaired, given_up) = (0, false, false);
                 if restarts > 0 && fine_since.elapsed() > secs(1800) { restarts = 0; let _ = std::fs::remove_file(&counter); }
+                // the radio works, is the phone on a network? Being without one never counts towards a restart
+                if !matches!(found, Radio::Fine) || read("/sys/class/net/usb0/carrier").as_deref() == Some("1") || !lost(&mut answered) { gone = None; continue }
+                if gone.get_or_insert_with(Instant::now).elapsed() < secs(600) || switched.is_some_and(|t| t.elapsed() < secs(1800)) || shooting() { continue }
+                (gone, switched) = (None, Some(Instant::now()));
+                say("network: none for ten minutes, switching Wi-Fi off and on");
+                if setup().report { say("only reporting, Wi-Fi is left alone"); continue }
+                wifi_off("network");
+                std::thread::sleep(secs(5));
+                if marked() { wifi_on() }
             }
         }
     }

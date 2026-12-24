@@ -32,7 +32,8 @@ grep -qx 'device-oneplus-fajita' "$root/etc/apk/world" 2>/dev/null ||
 
 files="usr/local/bin/usb-ncm-setup.sh usr/local/bin/boot-beep.sh
 etc/systemd/system/usb-ncm.service etc/systemd/system/boot-beep.service
-etc/nftables.d/02_mobile.nft"
+etc/nftables.d/02_mobile.nft
+etc/tmpfiles.d/50-ufs-no-clock-scaling.conf"
 own_units="usb-ncm boot-beep"
 # rmtfs, tqftpserv and pd-mapper are what Wi-Fi needs, keep them on.
 system_units="sshd rmtfs tqftpserv pd-mapper"

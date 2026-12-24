@@ -111,6 +111,10 @@ nothing and prints what differs.
 
 - **No `wlan0` at all, and no error.** The Wi-Fi firmware runs inside the modem
   DSP. `rmtfs`, `tqftpserv` and `pd-mapper` must be running.
+- **Every disk write hangs while SSH still answers.** In kernel 7.1.0-rc1 the
+  clock scaling of the storage deadlocks with its exception handler.
+  `rootfs/etc/tmpfiles.d/50-ufs-no-clock-scaling.conf` switches the scaling off,
+  the script installs it.
 - **`ath10k` errors with code -108.** I saw them after stopping the modem. The
   chip was fine.
 - **The phone vanishes about 2.5 minutes after boot.** That is sxmo

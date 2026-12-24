@@ -11,14 +11,25 @@ dependencies.
   scan. Being far from the router is not that, a scan works everywhere. Wi-Fi is
   switched off and on first, then the phone restarts, at most twice in a row.
 
+It also makes one mild repair, being without a network never restarts the phone:
+
+- **No network.** The radio works, but for 10 minutes in a row the phone has had no
+  network: a saved Wi-Fi network is in sight and `wlan0` is not connected or has no
+  IPv4 address, or the gateway stopped answering ping (only a gateway that answered
+  before counts, some routers never do). Wi-Fi is switched off and on, then not
+  again for 30 minutes. A network that is out of range or a router that is switched
+  off is left alone. If Wi-Fi does not come back on within 10 minutes, that is a dead
+  radio, see above. Nothing is done while a computer is connected by cable or
+  a picture is being taken. It asks `nmcli` and `busybox ip` and `ping`.
+
 It does nothing for the first 5 minutes after the start (disk) or 10 (radio), when
 the owner switched Wi-Fi off, or, for the radio, while a computer is connected by
 cable. A restart because of the radio waits for a picture being taken.
 
 ## Install
 
-The panic has to restart the phone, and systemd should feed a watchdog for the
-hangs it can see:
+First the settings, as root. The panic has to restart the phone, and systemd
+should feed a watchdog for the hangs it can see:
 
 ```sh
 echo softdog > /etc/modules-load.d/50-self-restart.conf
@@ -41,9 +52,19 @@ EOF
 `/dev/watchdog1` is softdog here. Do not use `/dev/watchdog0`, the hardware timer:
 when it fired, my phone stayed off until I pressed the buttons.
 
-The scan needs the package `iw`, without it only the interface and the modem are
-checked. Build it like [phone-buttons](../buttons/README.md#install), copy the
-program to `/usr/local/bin/phone-guard` and the unit to `/etc/systemd/system/`, then
+Now restart the phone, so that all of this is in effect, and check it:
+
+```sh
+sysctl kernel.panic    # must say: kernel.panic = 10
+```
+
+With 0 a panic would leave the phone standing there. The guard does not panic then,
+it only writes to the kernel log that the setting is missing.
+
+Then the program. The scan needs the package `iw`, without it only the interface
+and the modem are checked. Build it like
+[phone-buttons](../buttons/README.md#install), copy the program to
+`/usr/local/bin/phone-guard` and the unit to `/etc/systemd/system/`, then
 `systemctl enable --now phone-guard`. To see first what it would do, add `--report`
 to `ExecStart`: it then only writes to the kernel log (`dmesg | grep phone-guard`).
 
@@ -51,5 +72,6 @@ to `ExecStart`: it then only writes to the kernel log (`dmesg | grep phone-guard
 
 A frozen test file system made it restart the phone for real, with the waiting
 times shortened; the phone was back in about a minute. The radio cases were only
-tried with invented faults, never with a dead modem. A CPU stuck for good was not
-tried at all.
+tried with invented faults, never with a dead modem. The repair for a missing
+network has not been tried on a real network. A CPU stuck for good was not tried at
+all.
