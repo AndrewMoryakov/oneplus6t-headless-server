@@ -14,7 +14,10 @@ screen.
 - **Camera**: take a photo with a program you put on the phone yourself,
   `/opt/phone-camera/photo.sh`. It saves one JPEG into `photos/` beside it and ends
   with a line `photo FILE` or `error: REASON`. A file `ways` beside it (`ID LABEL`
-  per line) adds a button for each other way it can shoot. None is included here.
+  per line) adds a button for each other way it can shoot. A program that can light up the
+  dark keeps a file `lamp` there with `off`, `focus` (the lamp shines while the
+  lens looks) or `picture` (to the end of the picture); the page then offers the
+  choice. No camera program is included here.
   The photos are a grid by day, newest first, and a click opens one over the whole
   window: the others by arrows or swipe, actual size, download, delete. Pictures
   taken with the phone's keys turn up by themselves. The grid loads small pictures

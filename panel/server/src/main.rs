@@ -29,9 +29,9 @@ const READS: [&str; 26] = [
     "ports", "mirrors", "camera", "camera_photo", "camera_thumb", "sounds", "modes",
 ];
 /// the only parameters that may appear in the log: never a PIN, password or command
-const LOGGED: [&str; 24] = [
+const LOGGED: [&str; 25] = [
     "unit", "action", "kind", "target", "value", "persist", "name", "ssid", "pid", "signal", "zone", "on", "off",
-    "id", "settings", "reset", "as_root", "proto", "port", "from", "base", "every", "calendar", "theme",
+    "id", "settings", "reset", "as_root", "proto", "port", "from", "base", "every", "calendar", "theme", "lamp",
 ];
 
 struct Reply {

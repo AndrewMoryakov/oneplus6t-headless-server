@@ -1609,11 +1609,11 @@ function photoViewer({ photos, label, remove, closed }) {
 PAGES.camera = root => {
   const shoot = h('button.primary', { onclick: () => take() }, T('Снять', 'Take a photo'));
   const buttons = h('div.row', shoot);
-  const note = h('div'), wall = h('div.wall');
+  const lampBox = h('div'), note = h('div'), wall = h('div.wall');
   const seconds = h('span', { 'aria-hidden': 'true' });
   const coming = h('div.shot.coming', h('div', h('span', T('Снимаю…', 'Taking…')), ' ', seconds));
   const tiles = new Map(), days = new Map(), near = new Set();
-  let ways = '[]', gone = false, asked = 0, pending = 0, busy = 0, clock = null;
+  let ways = '[]', lampShown = null, gone = false, asked = 0, pending = 0, busy = 0, clock = null;
   const way = p => ((album.list.ways || []).find(w => p.name.endsWith('-' + w.id + '.jpg')) || { label: '' }).label;
 
   const view = photoViewer({
@@ -1704,9 +1704,22 @@ PAGES.camera = root => {
     if (JSON.stringify(c.ways || []) !== ways) {
       ways = JSON.stringify(c.ways || []);
       fill(buttons, shoot, (c.ways || []).map(w => {
-        const b = h('button', { onclick: () => take(w), disabled: !!album.taking || !c.installed }, T('Снять с ', 'Take with ') + w.label);
+        const b = h('button', { onclick: () => take(w), disabled: !!album.taking || !c.installed }, w.id === 'light' ? T('Снять со вспышкой', 'Take with the flash') : T('Снять с ', 'Take with ') + w.label);
         return b;
       }));
+    }
+    if (c.lamp && c.lamp !== lampShown) {
+      lampShown = c.lamp;
+      const choice = h('select', { 'aria-label': T('Лампа в темноте', 'Lamp in the dark'), onchange: async e => {
+        lampShown = null; // drawn again from what the phone says, also after a refusal
+        await act('camera_lamp', { lamp: e.target.value }, T('Подействует со следующего снимка', 'Takes effect with the next picture'));
+        if (!gone) load();
+      } },
+      [['off', T('не включать', 'stays off')], ['focus', T('только для наводки', 'only to focus')], ['picture', T('на весь снимок', 'through the picture')]]
+        .map(([id, name]) => h('option', { value: id, selected: id === c.lamp }, name)));
+      fill(lampBox, h('label.row', { style: 'margin-top:12px' }, h('span', T('Лампа в темноте', 'Lamp in the dark')), choice),
+        h('p.muted', { style: 'margin-top:6px' }, T('Действует и для клавиш телефона. Помогает навестись на близкий предмет, снимок выходит на несколько секунд позже. Через оконное стекло не включайте: лампа отразится в нём.',
+          'Holds for the phone’s own keys too. Helps to focus on something near, the picture comes a few seconds later. Leave it off behind a window: the pane reflects it.')));
     }
     const there = new Set(c.photos.map(photoKey));
     for (const [key, tile] of tiles) {
@@ -1778,7 +1791,7 @@ PAGES.camera = root => {
   if (history.state && history.state.photo) history.back();
 
   fill(root, h('div.row.spread.pagehead', h('div', h('h1', T('Камера', 'Camera')), h('p.muted', T('Снимок занимает 15–30 секунд, в темноте дольше; всё это время телефону нужно лежать неподвижно. Нужны права админа.', 'A photo takes 15 to 30 seconds, longer in the dark; the phone has to keep still meanwhile. Needs administrator rights.'))), buttons),
-    note, wall);
+    lampBox, note, wall);
   if (album.list) render();
   else { fill(note, loading()); render(); }
   load();

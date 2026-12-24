@@ -42,7 +42,7 @@ const METHODS: &[(&str, Method)] = &[
     ("app_action", apps::app_action), ("app_log", apps::app_log),
     ("ports", apps::ports), ("port_open", apps::port_open), ("port_close", apps::port_close),
     ("port_confirm", apps::port_confirm), ("port_revert", apps::port_revert),
-    ("camera", camera::camera), ("camera_shoot", camera::camera_shoot), ("camera_photo", camera::camera_photo),
+    ("camera", camera::camera), ("camera_shoot", camera::camera_shoot), ("camera_photo", camera::camera_photo), ("camera_lamp", camera::camera_lamp),
     ("camera_thumb", camera::camera_thumb), ("camera_delete", camera::camera_delete),
     ("sounds", sounds::sounds), ("sounds_set", sounds::sounds_set), ("sounds_play", sounds::sounds_play),
     ("keys_prepare", sounds::keys_prepare),

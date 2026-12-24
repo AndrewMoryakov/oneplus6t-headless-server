@@ -1,6 +1,8 @@
 //! Photos. The phone needs its own program for this: /opt/phone-camera/photo.sh takes one picture, puts it
 //! into photos/ beside itself and ends with a line "photo FILE" or "error: REASON". If it can take pictures in other
 //! ways too, a file "ways" beside it lists them, a line each: "ID LABEL". The ID becomes the program's second argument.
+//! If it can light up the dark, a file "lamp" beside it says when: "off", "focus" (while the lens looks) or "picture"
+//! (to the end of the picture). The page changes the word; without the file it offers no such choice.
 //! The page shows the photos as a grid of small pictures, see thumbs.rs.
 use crate::thumbs;
 use crate::util::{confirmed, home, need_root, re, run, s, tail, R};
@@ -15,6 +17,8 @@ use std::sync::{LazyLock, Mutex};
 const PROGRAM: &str = "/opt/phone-camera/photo.sh";
 const PHOTOS: &str = "/opt/phone-camera/photos";
 const WAYS: &str = "/opt/phone-camera/ways";
+const LAMP: &str = "/opt/phone-camera/lamp";
+const LAMPS: [&str; 3] = ["off", "focus", "picture"];
 /// a picture travels in one answer, so a stray huge file must not
 pub const LARGEST: u64 = 24 << 20;
 /// width and height already read from the headers, by the name the small picture is kept under
@@ -32,6 +36,29 @@ fn ways() -> Vec<(String, String)> {
     std::fs::read_to_string(WAYS).unwrap_or_default().lines().take(8)
         .filter_map(|l| known.captures(l.trim()).map(|c| (c[1].to_owned(), c[2].to_owned())))
         .collect()
+}
+
+/// What the lamp does in the dark; None: this camera program has no such setting
+fn lamp(file: &Path) -> Option<&'static str> {
+    let text = std::fs::read_to_string(file).ok()?;
+    Some(LAMPS.into_iter().find(|l| *l == text.trim()).unwrap_or("off"))
+}
+
+pub fn camera_lamp(params: &Value) -> R {
+    need_root()?;
+    set_lamp(Path::new(LAMP), &s(params, "lamp"))
+}
+
+fn set_lamp(file: &Path, word: &str) -> R {
+    if !LAMPS.contains(&word) {
+        return Err("no such setting of the lamp".into());
+    }
+    if lamp(file).is_none() {
+        return Err("this camera program does not use the lamp".into());
+    }
+    let new = file.with_extension("new");
+    std::fs::write(&new, format!("{word}\n")).and_then(|_| std::fs::rename(&new, file)).map_err(|e| e.to_string())?;
+    Ok(json!(true))
 }
 
 /// The photos there are, newest first. A link is not one.
@@ -65,7 +92,7 @@ pub fn camera(_: &Value) -> R {
         }
         photo
     }).collect();
-    Ok(json!({"installed": Path::new(PROGRAM).is_file(), "photos": photos,
+    Ok(json!({"installed": Path::new(PROGRAM).is_file(), "photos": photos, "lamp": lamp(Path::new(LAMP)),
         "ways": ways().iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>()}))
 }
 
@@ -126,6 +153,22 @@ mod tests {
         for bad in ["", "../x.jpg", "a/b.jpg", ".jpg", "x.png", "x.jpg\n", "x.jpg.sh"] {
             assert!(valid_name(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_lamp_is_set_only_where_there_is_one() {
+        let dir = std::env::temp_dir().join(format!("pp-lamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lamp");
+        assert_eq!(lamp(&file), None);
+        assert!(set_lamp(&file, "focus").is_err() && !file.exists());
+        std::fs::write(&file, "nonsense\n").unwrap();
+        assert_eq!(lamp(&file), Some("off"));
+        assert!(set_lamp(&file, "focus").is_ok());
+        assert_eq!(lamp(&file), Some("focus"));
+        assert!(set_lamp(&file, "always").is_err());
+        assert_eq!(lamp(&file), Some("focus"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
