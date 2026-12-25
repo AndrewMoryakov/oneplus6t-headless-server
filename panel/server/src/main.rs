@@ -23,16 +23,29 @@ const STYLE: &str = include_str!("../../web/app.css");
 
 /// methods that only read; everything else is written to the log with its sender
 /// and, over the root session, keeps the admin rights open
-const READS: [&str; 26] = [
+const READS: [&str; 29] = [
     "metrics", "health", "info", "services", "unit_log", "processes", "logs", "network", "wifi_scan", "kernel",
     "sysctl", "system", "packages", "whoami", "ssh_info", "ssh_settings", "battery_history", "apps", "app_log",
-    "ports", "mirrors", "camera", "camera_photo", "camera_thumb", "sounds", "modes",
+    "ports", "mirrors", "camera", "camera_photo", "camera_thumb", "sounds", "modes", "parts", "mobile", "mobile_numbers",
 ];
 /// the only parameters that may appear in the log: never a PIN, password or command
-const LOGGED: [&str; 25] = [
+const LOGGED: [&str; 29] = [
     "unit", "action", "kind", "target", "value", "persist", "name", "ssid", "pid", "signal", "zone", "on", "off",
     "id", "settings", "reset", "as_root", "proto", "port", "from", "base", "every", "calendar", "theme", "lamp",
+    "internet", "roaming", "network", "slot",
 ];
+
+/// The words the log gets after a change that was tried; nothing for the ordinary questions back (rights, a
+/// confirmation). Fixed words only: an error's own text could hold a value that was sent.
+fn outcome(result: &Result<Value, String>) -> Option<&'static str> {
+    match result {
+        Ok(_) => Some(""),
+        Err(e) if e == "needs-root" || e.starts_with("confirm:") => None,
+        Err(e) if e == "connection lost" => Some(", link lost"),
+        Err(e) if e == "the phone did not answer in time" => Some(", no answer in time"),
+        Err(_) => Some(", failed"),
+    }
+}
 
 struct Reply {
     status: u16,
@@ -187,16 +200,18 @@ impl Panel {
                     p @ Value::Object(_) => p.clone(),
                     _ => return Err("bad request".into()),
                 };
-                let result = self.hub.call(method, &params, self.token(request))?;
-                if !READS.contains(&method) {
+                let result = self.hub.call(method, &params, self.token(request));
+                if let Some(end) = outcome(&result).filter(|_| !READS.contains(&method)) {
                     let shown: Map<String, Value> = params.as_object().into_iter().flatten()
                         .filter(|(k, _)| LOGGED.contains(&k.as_str()))
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
                     let shown = head(&Value::Object(shown).to_string(), 200);
-                    self.note(request, &format!("change {} {shown}", head(method, 40)));
+                    // the name comes from the request, and a failed one may be anything: no lines of its own
+                    let name: String = head(method, 40).chars().filter(|c| !c.is_control()).collect();
+                    self.note(request, &format!("change {name} {shown}{end}"));
                 }
-                Ok(json_reply(200, json!({"result": result})))
+                Ok(json_reply(200, json!({"result": result?})))
             }
             "/api/unlock" => {
                 if let Err(e) = self.hub.unlock(&text("password"), self.token(request)) {
@@ -267,5 +282,21 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_that_failed_is_written_down_too() {
+        let failed = |e: &str| outcome(&Err(e.into()));
+        assert_eq!(outcome(&Ok(json!(true))), Some(""));
+        assert_eq!(failed("connection lost"), Some(", link lost"));
+        assert_eq!(failed("the phone did not answer in time"), Some(", no answer in time"));
+        // what the phone says may repeat what it was sent
+        assert_eq!(failed("error: password hunter2 is too short"), Some(", failed"));
+        assert_eq!((failed("needs-root"), failed("confirm:sshd:access")), (None, None));
     }
 }

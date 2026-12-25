@@ -5,7 +5,7 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, LazyLock};
@@ -188,6 +188,15 @@ pub fn need_root() -> R<()> {
     } else {
         Err("needs-root".into())
     }
+}
+
+/// A program that is run as root: nobody else may be able to change it.
+pub fn owned_by_root(program: &str) -> R<()> {
+    let meta = std::fs::metadata(program).map_err(|_| format!("{program} is not installed"))?;
+    if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        return Err(format!("{program} must belong to root and be writable by root only"));
+    }
+    Ok(())
 }
 
 /// The page repeats a risky request with the name of what it touches.

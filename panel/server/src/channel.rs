@@ -44,6 +44,8 @@ pub struct Channel {
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
     waiting: Waiting,
+    /// when the last answer came, or when the wait of a channel with nothing to do began
+    heard: Arc<Mutex<Instant>>,
     counter: AtomicU64,
     alive: Arc<AtomicBool>,
 }
@@ -110,6 +112,7 @@ impl Channel {
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
             waiting: Default::default(),
+            heard: Arc::new(Mutex::new(Instant::now())),
             counter: AtomicU64::new(0),
             alive: Arc::new(AtomicBool::new(true)),
         };
@@ -117,12 +120,14 @@ impl Channel {
         // answers go to whoever waits for them, everything else to the greeting
         let (greet, greeting) = mpsc::channel::<String>();
         let (waiting, alive) = (channel.waiting.clone(), channel.alive.clone());
+        let heard = channel.heard.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
                 let line = String::from_utf8_lossy(&line).into_owned();
                 let message: Option<Value> = serde_json::from_str(&line).ok();
                 match message.as_ref().and_then(|m| m["id"].as_u64()) {
                     Some(id) => {
+                        *lock(&heard) = Instant::now();
                         if let (Some(slot), Some(message)) = (lock(&waiting).remove(&id), message) {
                             let _ = slot.send(message);
                         }
@@ -164,7 +169,13 @@ impl Channel {
     pub fn call(&self, method: &str, params: &Value, seconds: u64) -> Result<Value, String> {
         let number = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
         let (slot, answer) = mpsc::channel();
-        lock(&self.waiting).insert(number, slot);
+        {
+            let mut waiting = lock(&self.waiting);
+            if waiting.is_empty() {
+                *lock(&self.heard) = Instant::now();
+            }
+            waiting.insert(number, slot);
+        }
         let request = json!({"id": number, "method": method, "params": params});
         if let Err(e) = self.send(format!("{request}\n").as_bytes()) {
             lock(&self.waiting).remove(&number);
@@ -179,6 +190,17 @@ impl Channel {
             }
             Err(RecvTimeoutError::Disconnected) => Err("connection lost".into()),
         }
+    }
+
+    /// Give up on a channel after a reading that got no answer in time, unless another call still waits on it: a big
+    /// picture is only slow, and closing would lose it. Not for ever: with no answer to anything for `patience` it goes
+    /// all the same. A link that is really dead ssh ends by itself (ServerAliveInterval). True when it was closed.
+    pub fn close_if_stuck(&self, patience: Duration) -> bool {
+        let wait = !lock(&self.waiting).is_empty() && lock(&self.heard).elapsed() < patience;
+        if !wait {
+            self.close();
+        }
+        !wait
     }
 
     pub fn close(&self) {
@@ -247,6 +269,36 @@ mod tests {
             assert_eq!(out, format!("{greeting}\n0022\n"));
         }
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_late_reading_leaves_a_channel_another_call_waits_on() {
+        // stands in for ssh and a phone that greets and then answers nothing
+        let ssh = std::env::temp_dir().join(format!("pp-mute-{}", std::process::id()));
+        // written by another process, so that no test running alongside holds it open for writing
+        assert!(Command::new("sh").args(["-c", "printf '%s\\n' '#!/bin/sh' 'echo HAVE' \"echo '{\\\"ready\\\":true}'\" 'exec sleep 30' > \"$0\" && chmod 700 \"$0\""])
+            .arg(&ssh).status().unwrap().success());
+        let config = Config::parse(&json!({"targets": [{"host": "phone"}], "ssh": ssh}), ".".into()).unwrap();
+        let open = || Channel::open(&config, &config.targets[0], None).unwrap();
+        let (channel, long) = (open(), Duration::from_secs(60));
+        std::thread::scope(|scope| {
+            let picture = scope.spawn(|| channel.call("camera_photo", &json!({}), 3));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(channel.call("metrics", &json!({}), 1).is_err());
+            assert!(!channel.close_if_stuck(long) && channel.alive());
+            assert_eq!(picture.join().unwrap().unwrap_err(), "the phone did not answer in time");
+        });
+        // nobody else waits now
+        assert!(channel.close_if_stuck(long) && !channel.alive());
+        // and waiting others do not hold it open for ever
+        let channel = open();
+        std::thread::scope(|scope| {
+            let picture = scope.spawn(|| channel.call("camera_photo", &json!({}), 3));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(channel.close_if_stuck(Duration::from_millis(100)));
+            assert_eq!(picture.join().unwrap().unwrap_err(), "connection lost");
+        });
+        let _ = std::fs::remove_file(&ssh);
     }
 
     #[test]

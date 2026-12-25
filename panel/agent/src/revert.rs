@@ -45,6 +45,22 @@ impl Change {
         )
     }
 
+    /// The same for a change made by commands rather than in a file of its own.
+    pub fn script_of(&self, undo: &str) -> String {
+        let (previous, pending) = (self.previous_path(), self.pending_path());
+        format!("#!/bin/sh\n# undoes what the panel changed, unless the change was confirmed\n{undo}\nrm -f {previous} {pending}\n")
+    }
+
+    /// Where `arm` keeps what was there before, for an undo that reads it.
+    pub fn kept(&self) -> String {
+        self.previous_path()
+    }
+
+    /// A change of a file has its way back in `script`; one of commands has only what was written when it was armed.
+    fn way_back(&self) -> String {
+        if self.file.is_empty() { format!(". {}", self.script_path()) } else { self.script() }
+    }
+
     fn boot_unit(&self) -> String {
         format!(
             "[Unit]\n\
@@ -73,12 +89,21 @@ impl Change {
     /// Call after the file has been changed and checked, before the service
     /// rereads it: the way back has to be armed first.
     pub fn arm(&self, previous: Option<&str>) -> R<()> {
+        self.arm_with(previous, &self.script())
+    }
+
+    /// The way back given as shell commands: they must not contain anything secret or unchecked.
+    pub fn arm_commands(&self, previous: Option<&str>, undo: &str) -> R<()> {
+        self.arm_with(previous, &self.script_of(undo))
+    }
+
+    fn arm_with(&self, previous: Option<&str>, script: &str) -> R<()> {
         std::fs::create_dir_all(STATE).map_err(|e| e.to_string())?;
         put(&self.previous_path(), previous)?;
         private_write(&self.pending_path(), format!("{}\n", now() as u64 + SECONDS).as_bytes())?;
         let _ = run(&["systemctl", "stop", &format!("{}.timer", self.timer)], 30);
         let _ = run(&["systemctl", "reset-failed", &format!("{}.service", self.timer)], 30);
-        private_write(&self.script_path(), self.script().as_bytes())?;
+        private_write(&self.script_path(), script.as_bytes())?;
         private_write(&format!("/etc/systemd/system/{}", self.boot), self.boot_unit().as_bytes())?;
         check(&["systemctl", "daemon-reload"], 60)?;
         check(&["systemctl", "enable", self.boot], 60)?;
@@ -118,7 +143,7 @@ impl Change {
     pub fn revert(&self) -> R<()> {
         if self.is_pending() {
             let _ = run(&["systemctl", "stop", &format!("{}.timer", self.timer)], 30);
-            check(&["/bin/sh", "-c", &self.script()], 60)?;
+            check(&["/bin/sh", "-c", &self.way_back()], 60)?;
         }
         Ok(())
     }
@@ -127,7 +152,7 @@ impl Change {
     pub fn catch_up(&self) -> Option<u64> {
         match self.left() {
             Some(left) if left < -10 => {
-                let _ = run(&["/bin/sh", "-c", &self.script()], 60);
+                let _ = run(&["/bin/sh", "-c", &self.way_back()], 60);
                 None
             }
             Some(left) => Some(left.max(0) as u64),
@@ -145,5 +170,15 @@ mod tests {
         let change = Change { name: "sshd", file: "/x", service: "sshd", order: "Before", timer: "t", boot: "b.service" };
         assert!(change.script().contains("systemctl --no-block try-reload-or-restart sshd"));
         assert!(change.boot_unit().contains("Before=sshd.service"));
+    }
+
+    #[test]
+    fn a_way_back_of_commands_cleans_up_after_itself() {
+        let change = Change { name: "mobile", file: "", service: "NetworkManager", order: "After", timer: "t", boot: "b.service" };
+        let script = change.script_of("nmcli radio wwan on");
+        assert!(script.contains("\nnmcli radio wwan on\nrm -f /var/lib/phone-panel/mobile-previous /var/lib/phone-panel/mobile-pending\n"));
+        // nothing but what was given: NetworkManager is never reloaded, the Wi-Fi hangs on it
+        assert!(!script.contains("systemctl"));
+        assert_eq!(change.way_back(), ". /var/lib/phone-panel/mobile-revert.sh");
     }
 }

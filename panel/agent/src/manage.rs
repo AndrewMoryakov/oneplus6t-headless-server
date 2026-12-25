@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 // Losing any of these can cut the only way into a phone with a dead screen.
-pub const PROTECTED_UNITS: &str = r"^(sshd|usb-ncm|NetworkManager|wpa_supplicant|rmtfs|tqftpserv|pd-mapper|nftables|dbus.*|systemd-.*|user@.*)(\.service)?$";
+pub const PROTECTED_UNITS: &str = r"^(sshd?|usb-ncm|NetworkManager|wpa_supplicant|rmtfs|tqftpserv|pd-mapper|nftables|dbus.*|systemd-.*|user@.*)(\.service)?$";
 /// The motion sensor processor: a second start in one boot froze the phone for good, so starting asks as well.
 pub const ONCE_UNITS: &str = r"^(phone-sensors|hexagonrpcd.*)(\.service)?$";
 /// Without these the phone does not start, or cannot be reached any more.
@@ -356,6 +356,16 @@ fn pick(dir: &str, prefix: &str, target: &str) -> R<String> {
     entries(dir, prefix).into_iter().find(|e| e.1 == target).map(|e| e.0).ok_or_else(|| format!("no such device: {target}"))
 }
 
+/// What phone-mode sets for a mode and takes back with "balanced". Changed meanwhile, it is soon overwritten, and the
+/// way back brings the old value. Without the program for the modes there is no applied one.
+fn held_by_mode(kind: &str, target: &str, applied: Option<&str>) -> R<()> {
+    let held = matches!(kind, "governor" | "min_freq" | "max_freq") || kind == "sysctl" && target == "kernel.sched_util_clamp_min_rt_default";
+    match applied {
+        Some(mode) if held && mode != "balanced" => Err(format!("the power mode ({mode}) holds this value: choose \"balanced\" first")),
+        _ => Ok(()),
+    }
+}
+
 pub fn kernel_set(params: &Value) -> R {
     need_root()?;
     let (kind, target) = (s(params, "kind"), s(params, "target"));
@@ -364,6 +374,7 @@ pub fn kernel_set(params: &Value) -> R {
     if !re(r"^[\w .:,+\t/-]*$").is_match(&value) {
         return Err("unsupported characters in the value".into());
     }
+    held_by_mode(&kind, &target, crate::modes::now()["applied"].as_str())?;
     let offered = |ok: bool, by: &str| if ok { Ok(()) } else { Err(format!("value not offered by the {by}")) };
     match kind.as_str() {
         "governor" | "min_freq" | "max_freq" => {
@@ -572,6 +583,15 @@ fn purged(plan: &str) -> Vec<String> {
     plan.lines().filter_map(|l| line.captures(l.trim()).map(|c| c[1].to_string())).collect()
 }
 
+/// Asked for by name, apk writes the bare name into /etc/apk/world and the version the package was held at is gone:
+/// the next upgrade moves it, the kernel above all.
+fn pin_kept(name: &str) -> R<()> {
+    if re(VITAL_PACKAGES).is_match(name) {
+        return Err(format!("not added: {name} is one the phone needs to start or to stay on the network, and asking for it again would drop the version it is held at"));
+    }
+    Ok(())
+}
+
 pub fn package_action(params: &Value) -> R {
     need_root()?;
     let (action, name) = (s(params, "action"), s(params, "name"));
@@ -587,6 +607,8 @@ pub fn package_action(params: &Value) -> R {
                     return Err(format!("not removed, the phone needs what would go with it: {}", vital.join(", ")));
                 }
                 confirmed(params, &name, "careful")?;
+            } else {
+                pin_kept(&name)?;
             }
             // removing needs nothing from the mirrors, and a silent one would hold it up
             let mut args = vec!["apk", &action, "--no-interactive"];
@@ -639,17 +661,30 @@ fn unit_changes_packages() -> bool {
         .any(|pid| ["apk", "mkinitfs", "boot-deploy"].contains(&text(format!("/proc/{pid}/comm")).trim()))
 }
 
-/// A command in a unit of its own: this system kills everything a session has started when the session ends, and a
-/// package change must outlive a lost link or a restarted panel. Its output goes straight to the file it is given.
-fn in_unit(home: &str, args: &[&str]) -> R<Command> {
+/// The words that start a program in a unit of its own: this system kills everything a session has started when the
+/// session ends, and some work must outlive a lost link or a restarted panel.
+pub fn own_unit(unit: &str, about: &str, rules: &[&str], home: &str, args: &[&str]) -> Vec<String> {
+    let mut words: Vec<String> = ["systemd-run", "--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no",
+        "--unit", unit, "--description", about].map(String::from).to_vec();
+    for rule in rules {
+        words.extend(["--property".to_string(), rule.to_string()]);
+    }
+    for set in ["LC_ALL=C.UTF-8", "TERM=dumb", "PAGER=cat", "SYSTEMD_PAGER="] {
+        words.extend(["--setenv".to_string(), set.to_string()]);
+    }
+    words.extend(["--setenv".to_string(), format!("HOME={home}"), format!("--working-directory={home}"), "--".to_string()]);
+    words.extend(args.iter().map(|a| a.to_string()));
+    words
+}
+
+/// A package change, in the one unit made for that. Its output goes straight to the file it is given.
+pub fn in_unit(home: &str, args: &[&str]) -> R<Command> {
     if packages_busy() {
         return Err("still changing packages, one change at a time: look again in some minutes".into());
     }
-    let mut command = Command::new("systemd-run");
-    command.args(["--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no", "--unit", PACKAGES_UNIT,
-        "--description", "Package change asked for in the phone panel", "--property", "TimeoutStopSec=10min",
-        "--setenv", "LC_ALL=C.UTF-8", "--setenv", "TERM=dumb", "--setenv", "PAGER=cat", "--setenv", "SYSTEMD_PAGER="]);
-    command.arg("--setenv").arg(format!("HOME={home}")).arg(format!("--working-directory={home}")).arg("--").args(args);
+    let words = own_unit(PACKAGES_UNIT, "Package change asked for in the phone panel", &["TimeoutStopSec=10min"], home, args);
+    let mut command = Command::new(&words[0]);
+    command.args(&words[1..]);
     Ok(command)
 }
 
@@ -668,11 +703,13 @@ fn changes_packages(group: u32) -> bool {
 }
 
 /// How a command ended; without a code it is still running and was left alone.
-struct Ran { code: Option<i32>, output: String, cut: bool, late: bool }
+pub struct Ran { pub code: Option<i32>, pub output: String, cut: bool, late: bool }
 
 /// Its output goes to a file, so it can go on when nobody listens any more. After the time limit it is killed with
 /// everything it started, except while packages are being changed.
-fn watched(mut command: Command, seconds: u64) -> R<Ran> {
+pub fn watched(mut command: Command, seconds: u64) -> R<Ran> {
+    // only a command started in the package unit may be spared for what runs there, or killed through it
+    let ours = command.get_args().any(|a| a == PACKAGES_UNIT);
     let temp = format!("/tmp/pp-out.{}.{}", std::process::id(), u64::from_le_bytes(random::<8>()?));
     let mut output = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)
         .open(&temp).map_err(|e| e.to_string())?;
@@ -694,7 +731,7 @@ fn watched(mut command: Command, seconds: u64) -> R<Ran> {
         if started.elapsed() > Duration::from_secs(seconds) {
             late = true;
             // a line that only looks like a package change must not run for ever either
-            let unit = packages_busy();
+            let unit = ours && packages_busy();
             if changes_packages(child.id()) || unit && unit_changes_packages() {
                 std::thread::spawn(move || child.wait());
                 break None;
@@ -816,6 +853,51 @@ mod tests {
     }
 
     #[test]
+    fn only_a_command_of_the_package_unit_is_judged_by_it() {
+        // a systemctl that finds the package unit at work and writes down what else it is told
+        let dir = std::env::temp_dir().join(format!("pp-ctl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let told = dir.join("told");
+        // written by another process, so that no test running alongside holds it open for writing
+        let script = format!("#!/bin/sh\n[ \"$1\" = is-active ] || echo \"$@\" >> {}\n", told.display());
+        assert!(Command::new("sh").args(["-c", "printf %s \"$1\" > \"$0\" && chmod 700 \"$0\""])
+            .arg(dir.join("systemctl")).arg(script).status().unwrap().success());
+        let path = std::env::var("PATH").unwrap();
+        std::env::set_var("PATH", format!("{}:{path}", dir.display()));
+        let shell = || { let mut c = Command::new("/bin/sh"); c.args(["-c", "sleep 30"]); c };
+        let console = watched(shell(), 1);
+        let left_alone = !told.exists();
+        let mut of_the_unit = shell();
+        of_the_unit.arg(PACKAGES_UNIT);
+        let package = watched(of_the_unit, 1);
+        std::env::set_var("PATH", path);
+        let killed = text(&told);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(console.unwrap().code, Some(-9));
+        assert!(left_alone, "a console command reached into the package unit");
+        assert_eq!(package.unwrap().code, Some(-9));
+        assert_eq!(killed, format!("kill --signal=KILL {PACKAGES_UNIT}"));
+    }
+
+    #[test]
+    fn a_pinned_package_is_not_asked_for_again() {
+        for name in ["linux-postmarketos-qcom-sdm845", "device-oneplus-fajita", "busybox"] { assert!(pin_kept(name).is_err(), "{name}"); }
+        assert!(pin_kept("imv").is_ok());
+    }
+
+    #[test]
+    fn a_power_mode_holds_what_it_will_give_back() {
+        let boost = "kernel.sched_util_clamp_min_rt_default";
+        for (kind, target) in [("governor", "policy0"), ("min_freq", "policy4"), ("max_freq", "policy4"), ("sysctl", boost)] {
+            for mode in ["economical", "performance"] { assert!(held_by_mode(kind, target, Some(mode)).is_err(), "{kind} {mode}"); }
+            for mode in [Some("balanced"), None] { assert!(held_by_mode(kind, target, mode).is_ok(), "{kind} {mode:?}"); }
+        }
+        for (kind, target) in [("sysctl", "vm.swappiness"), ("sysctl", "kernel.sched_util_clamp_min"), ("led", "white:flash"), ("devfreq_governor", "5000000.gpu")] {
+            assert!(held_by_mode(kind, target, Some("economical")).is_ok(), "{kind} {target}");
+        }
+    }
+
+    #[test]
     fn saved_lines_replace_only_their_own_setting() {
         let old = "# written by phone-panel\nvm.swappiness = 10\nvm.swappiness_x = 1\n";
         let new = keep_lines(old, "vm.swappiness ", Some("vm.swappiness = 20")).unwrap();
@@ -828,6 +910,8 @@ mod tests {
     #[test]
     fn protected_names() {
         assert!(re(PROTECTED_UNITS).is_match("sshd.service"));
+        assert!(re(PROTECTED_UNITS).is_match("ssh.service") && re(PROTECTED_UNITS).is_match("ssh"));
+        assert!(!re(PROTECTED_UNITS).is_match("ssh-agent.service"));
         assert!(!re(PROTECTED_UNITS).is_match("chronyd.service"));
         assert!(re(ONCE_UNITS).is_match("phone-sensors.service") && re(ONCE_UNITS).is_match("hexagonrpcd-sdsp"));
         assert!(!re(ONCE_UNITS).is_match("phone-sensors-start.timer"));

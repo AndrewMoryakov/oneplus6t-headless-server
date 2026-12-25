@@ -16,6 +16,8 @@ const SESSION_MAX: Duration = Duration::from_secs(24 * 3600);
 /// wrong sudo passwords in a row before no more are tried, and for how long
 const SUDO_TRIES: u32 = 5;
 const SUDO_PAUSE: Duration = Duration::from_secs(600);
+/// how long a channel others are waiting on may stay silent before a late reading closes it after all
+const PATIENCE: Duration = Duration::from_secs(90);
 /// signing in has its own requests, these cannot be asked for by name
 const PRIVATE: [&str; 3] = ["auth_status", "auth_check", "auth_change"];
 
@@ -23,6 +25,10 @@ fn slow(method: &str) -> u64 {
     match method {
         "package_action" | "mirror_set" => 320,
         "camera_shoot" => 230,
+        // the way back of a mobile change may wait a minute for the modem
+        "mobile_set" | "mobile_apn" | "mobile_revert" => 120,
+        "mobile_slot" | "mobile_network" | "mobile_radio" => 110,
+        "mobile_connect" | "mobile_pin" | "mobile_numbers" => 60,
         "camera_thumb" => 40,
         "mirror_restore" => 200,
         "service_action" | "app_save" | "app_action" | "app_remove" => 100,
@@ -158,7 +164,7 @@ impl Hub {
                 let health = user.call("health", &json!({}), 15);
                 lock(&self.watch).check(epoch(), health.as_ref().ok());
                 if health.is_err() {
-                    user.close();
+                    user.close_if_stuck(PATIENCE);
                     continue;
                 }
             }
@@ -178,9 +184,11 @@ impl Hub {
                         state.latest = sample;
                         state.error = None;
                     }
+                    // a channel that stays open for a slow picture is still connected
                     Err(e) => {
-                        lock(&self.state).error = Some(e);
-                        user.close();
+                        if user.close_if_stuck(PATIENCE) {
+                            lock(&self.state).error = Some(e);
+                        }
                     }
                 }
             }
@@ -378,7 +386,7 @@ impl Hub {
             return Err("unknown method".into());
         }
         let root = self.root(token);
-        let needs_proof = method == "ssh_confirm" || method == "port_confirm";
+        let needs_proof = matches!(method, "ssh_confirm" | "port_confirm" | "mobile_confirm");
         if (needs_proof || method == "run_command") && root.is_none() {
             return Err("needs-root".into());
         }

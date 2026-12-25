@@ -156,6 +156,8 @@ const WHY = {
   battery: () => T('Батарея будет садиться быстрее, даже когда телефон ничем не занят. Режим останется и после перезагрузки, пока не выбрать другой или не сдвинуть переключатель.', 'The battery will drain faster, even while the phone is idle. The mode stays after a reboot too, until another is chosen or the slider is moved.'),
   power: () => T('Выключенный телефон включается только кнопкой на нём самом.',
     'A powered-off phone can only be started with its own button.'),
+  pin: () => T('Это последняя попытка, или телефон не знает, сколько их осталось. После неверного PIN SIM может заблокироваться, и понадобится PUK.',
+    'This is the last try, or the phone does not know how many are left. A wrong PIN can block the SIM, and the PUK is then needed.'),
 };
 
 // What exactly is about to happen, shown in every confirmation.
@@ -194,6 +196,7 @@ function describe(method, p) {
       if (p.kind === 'module_blacklist') return T(`Запретить модуль ${p.target}`, `Block the module ${p.target}`);
       return `${p.target} = ${p.value}`;
     case 'mode_set': return T('Производительный режим от батареи', 'Performance on battery');
+    case 'mobile_pin': return T('Отправить PIN в SIM-карту', 'Send the PIN to the SIM');
     default: return method;
   }
 }
@@ -235,8 +238,12 @@ function plain(message) {
   if (kept) return T(`Не остановлено: службу ${kept[1]} останавливать нельзя, так задано в её настройках`, `Not stopped: ${kept[1]} must not be stopped, its settings forbid it`);
   const pinned = /^(\S+) stays loaded: /.exec(message);
   if (pinned) return T(`Не выгружено: без ${pinned[1]} ядро падает. Убрать его можно только перезагрузкой`, `Not unloaded: taking ${pinned[1]} out crashes the kernel. Only a reboot removes it`);
+  const held = /^the power mode \((\w+)\) holds this value/.exec(message);
+  if (held) return T(`Не изменено: сейчас это значение держит режим «${modeName(held[1])}» и скоро перезаписал бы его. Сначала выбери «Сбалансированный» в разделе «Система»`, `Not changed: the “${modeName(held[1])}” power mode holds this value and would soon overwrite it. Choose “Balanced” on the System page first`);
+  const notAdded = /^not added: (\S+) /.exec(message);
+  if (notAdded) return T(`Не установлено: без пакета ${notAdded[1]} телефон не включится или пропадёт из сети, а повторная установка сняла бы закреплённую версию. Если это и правда нужно, сделай это в консоли, указав версию: apk add имя=версия`, `Not installed: the phone needs ${notAdded[1]} to start or to stay on the network, and installing it again would drop the version it is held at. If you really mean it, use the console and name the version: apk add name=version`);
   if (message.startsWith('still changing packages')) return T('Пакеты ещё меняются. Прерывать это нельзя, поэтому телефон продолжает сам. Загляните сюда через несколько минут', 'Packages are still being changed. That is never stopped half-way, the phone goes on by itself. Look again in some minutes');
-  return message;
+  return mobileSays(message);
 }
 
 // Run an action, report the outcome, then refresh the view.
@@ -403,10 +410,11 @@ function xray() {
     level.setAttribute('y', 518 - 228 * (b.capacity || 0) / 100);
     percent.textContent = (b.capacity ?? '–') + ' %';
     cellSub.textContent = `${deg(b.temp)}, ${(b.voltage || 0).toFixed(2)} ${T('В', 'V')}`;
-    info.battery = `${T('Батарея', 'Battery')}: ${b.status}\n${deg(b.temp)}`;
+    info.battery = m.battery ? `${T('Батарея', 'Battery')}: ${b.status}\n${deg(b.temp)}` : T('Батареи нет', 'No battery');
     const power = cabled(m);
     usb.setAttribute('fill', power ? 'color-mix(in oklab, var(--good) 45%, var(--heat0))' : 'var(--heat0)');
-    info.usb = power ? T('Питание по кабелю есть', 'Powered by the cable') : T('Кабеля нет, телефон работает от батареи', 'No cable, running on the battery');
+    info.usb = power ? T('Питание по кабелю есть', 'Powered by the cable')
+      : m.battery ? T('Кабеля нет, телефон работает от батареи', 'No cable, running on the battery') : T('Про питание ничего не известно', 'Nothing is known about the power');
   };
   return root;
 }
@@ -635,7 +643,7 @@ PAGES.overview = root => {
       if (hot >= 80) add('bad', T(`Перегрев: ${Math.round(hot)} °C`, `Overheating: ${Math.round(hot)} °C`));
       else if (hot >= 65) add('warn', T(`Телефон горячий: ${Math.round(hot)} °C`, `The phone is hot: ${Math.round(hot)} °C`));
       if (m.failed.length) add('bad', T('Службы с ошибкой: ', 'Failed services: ') + m.failed.join(', '));
-      if (!m.nosuspend) add('serious', T('Сон не выключен: телефон уснёт через пару минут без связи', 'Auto-suspend is on: the phone will sleep after a couple of idle minutes'));
+      if (m.sxmo && !m.nosuspend) add('serious', T('Сон не выключен: телефон уснёт через пару минут без связи', 'Auto-suspend is on: the phone will sleep after a couple of idle minutes'));
       if (m.disk.used / m.disk.total > .85) add('warn', T('Диск заполнен больше чем на 85 %', 'Disk is more than 85 % full'));
       if (m.mem.available / m.mem.total < .1) add('warn', T('Свободной памяти меньше 10 %', 'Less than 10 % of memory is free'));
       if (m.battery && m.battery.design && m.battery.full / m.battery.design < .8) add('warn', T('Батарея сильно изношена', 'The battery is badly worn'));
@@ -648,7 +656,7 @@ PAGES.overview = root => {
 
 PAGES.hardware = root => {
   const clusters = [0, 1].map(() => h('div.cores'));
-  const zones = h('div.tiles'), battery = h('div'), chargers = h('div'), proc = h('div'), lights = h('div.stack', loading());
+  const zones = h('div.tiles'), battery = h('div'), chargers = h('div'), proc = h('div'), lights = h('div.stack', loading()), parts = h('div', loading());
   fill(root, head(T('Железо', 'Hardware')),
     h('div.columns',
       panel(T('Ядра процессора', 'CPU cores'),
@@ -657,8 +665,35 @@ PAGES.hardware = root => {
       panel(T('Батарея и питание', 'Battery and power'), battery, h('div', { style: 'margin-top:14px' }, chargers)),
       panel(T('Датчики температуры', 'Temperature sensors'), zones),
       h('div.stack',
+        panel(T('Включать по необходимости', 'Switched on when needed'), parts),
         panel(T('Свет и подсветка', 'Lights'), lights),
         panel(T('Сопроцессоры', 'Coprocessors'), proc))));
+  const partWords = {
+    usb: ['USB', T('Доступ к телефону по кабелю.', 'Reaching the phone over the cable.')],
+    touch: [T('Сенсор экрана', 'Touch sensor'), T('Экран разбит, сенсор нужен только с новым.', 'The screen is broken, only a new one needs it.')],
+    bluetooth: ['Bluetooth', T('Беспроводные наушники и датчики.', 'Wireless headphones and sensors.')],
+    nfc: ['NFC', T('Метки и карты вплотную к телефону.', 'Tags and cards held to the phone.')],
+  };
+  const partWhy = {
+    start: T('Пока включён: после запуска USB работает десять минут.', 'On for now: USB works for ten minutes after a start.'),
+    wifi: T('Пока включён: нет Wi-Fi, и кабель остаётся единственным входом.', 'On for now: without Wi-Fi the cable is the only way in.'),
+    cable: T('Пока включён: по кабелю подключён компьютер.', 'On for now: a computer is connected by cable.'),
+  };
+  const loadParts = async () => {
+    const p = await act('parts', {});
+    if (!p) return fill(parts, h('p.muted', T('Не удалось узнать состояние', 'Could not get the state')));
+    if (!p.installed) return fill(parts, h('p.muted', T('На телефоне нет программы для этих переключателей', 'The phone has no program for these switches')));
+    fill(parts, h('div.stack', p.parts.map(({ id, chosen, now, why }) => {
+      const [name, note] = partWords[id] || [id, ''];
+      return h('div.row.spread', { style: 'flex-wrap:nowrap' },
+        h('div', h('strong', name), ' ', h('span.tag', now ? T('включён', 'on') : T('выключен', 'off')), h('div.muted', partWhy[why] || note)),
+        h('button.small', { style: 'flex:none',
+          'aria-label': `${chosen ? T('Выключить', 'Turn off') : now ? T('Оставить включённым', 'Keep on') : T('Включить', 'Turn on')}: ${name}`,
+          onclick: () => act('part_set', { id, on: !chosen }, `${name}: ${T('выбор сохранён', 'choice kept')}`, loadParts),
+        }, chosen ? T('Выключить', 'Turn off') : now ? T('Оставить включённым', 'Keep on') : T('Включить', 'Turn on')));
+    })), h('p.muted', { style: 'margin-top:12px' }, T('Выбор сохраняется после перезагрузки и не зависит от режима работы.', 'The choice survives a restart and does not depend on the power mode.')));
+  };
+  loadParts();
   const loadLights = async () => {
     const k = await act('kernel', {});
     if (!k) return;
@@ -684,7 +719,7 @@ PAGES.hardware = root => {
       const b = m.battery;
       fill(battery, b ? facts([
         [T('Заряд', 'Charge'), `${b.capacity} %, ${b.status}`],
-        [T('Ёмкость', 'Capacity'), `${Math.round(b.full / 1000)} ${T('мА·ч из заводских', 'mAh of factory')} ${Math.round(b.design / 1000)} (${Math.round(b.full / b.design * 100)} %)`],
+        b.full && b.design && [T('Ёмкость', 'Capacity'), `${Math.round(b.full / 1000)} ${T('мА·ч из заводских', 'mAh of factory')} ${Math.round(b.design / 1000)} (${Math.round(b.full / b.design * 100)} %)`],
         [T('Напряжение', 'Voltage'), b.voltage.toFixed(3) + T(' В', ' V')],
         [T('Ток', 'Current'), b.current.toFixed(3) + T(' А', ' A')],
         [T('Температура', 'Temperature'), deg(b.temp)],
@@ -750,6 +785,237 @@ PAGES.network = root => {
       panel(T('Интерфейсы', 'Interfaces'), devices),
       h('div.stack', panel('Wi-Fi', saved, h('div', { style: 'margin:14px 0' }, scanButton), found), panel(T('Открытые порты', 'Listening ports'), ports))));
   load();
+};
+
+// -- mobile network -----------------------------------------------------------
+
+// What the phone refuses about the SIM, in the reader's language.
+const mobileSays = message => {
+  const tries = /^the SIM did not accept the PIN, tries left: (\d+)$/.exec(message);
+  if (tries) return T(`SIM не приняла PIN. Осталось попыток: ${tries[1]}`, message);
+  const back = /^could not connect, the settings are back as they were: ([\s\S]*)$/.exec(message);
+  if (back) return T('Подключиться не получилось, настройки вернулись как были. Ответ телефона: ', 'Could not connect, the settings are back as they were. The phone says: ') + back[1];
+  const known = {
+    'no modem': T('Модема не видно', 'No modem is seen'),
+    'the mobile profile is missing': T('На телефоне нет профиля mobile', 'The phone has no “mobile” profile'),
+    'a change is already waiting to be confirmed': T('Прошлое изменение ещё ждёт подтверждения', 'A change is still waiting to be confirmed'),
+    'too late: the previous settings are already back': T('Поздно: прежние настройки уже вернулись', 'Too late: the previous settings are already back'),
+    'first needs the SIM internet up': T('Сначала интернет через SIM должен подключиться: выбери «резерв» и дождись подключения', 'The SIM internet has to be up first: choose “reserve” and wait for it'),
+    'mobile internet is switched off': T('Интернет через SIM выключен', 'Internet over the SIM is switched off'),
+    'NetworkManager did not take the change': T('NetworkManager не принял изменение', message),
+    'bad APN': T('APN: латинские буквы, цифры, точка, дефис и подчёркивание, первой буква или цифра', 'APN: letters, digits, dots, dashes and underscores, starting with a letter or digit'),
+    'bad user name or password': T('Имя и пароль: до 64 знаков, не начинаются с дефиса', 'User name and password: up to 64 characters, not starting with a dash'),
+    'a PIN is 4 to 8 digits': T('PIN состоит из 4–8 цифр', message),
+    'the SIM did not accept the PIN': T('SIM не приняла PIN', message),
+    'no answer about the PIN, look at the tries left before another one': T('Ответа про PIN нет. Прежде чем вводить снова, посмотри, сколько осталось попыток', message),
+    'the SIM is not waiting for a PIN': T('SIM сейчас не ждёт PIN', message),
+    'the network can be chosen only with a working SIM': T('Тип сети можно выбрать, только когда SIM вставлена и разблокирована', message),
+  };
+  return known[message] || (message.startsWith('no way back: ') ? T('Изменение не сделано: не было бы пути назад. ', 'Nothing was changed, there would be no way back. ') + message.slice(13) : message);
+};
+
+PAGES.mobile = root => {
+  const status = h('div', loading()), card = h('div'), internet = h('div'), apn = h('div'), modem = h('div'), numbers = h('div');
+  let gone = false, reading = false, asking = false, turn = 0;
+  const drawn = new Map();
+  // A part is drawn again only when what it shows has changed: a reading never wipes what is being typed.
+  const draw = (box, shows, what) => {
+    const key = JSON.stringify(shows);
+    if (drawn.get(box) === key) return;
+    drawn.set(box, key);
+    fill(box, what());
+  };
+  const check = checked => { const box = h('input', { type: 'checkbox' }); box.checked = checked; return box; };
+
+  function keep(seconds) {
+    if (asking) return;
+    asking = true;
+    keepOrRevert(seconds, {
+      title: T('Оставить так?', 'Keep it like this?'),
+      hint: T('При «Оставить» панель заново зайдёт на телефон и проверит, что до него можно достучаться. Если связь пропала, ничего не делай: телефон вернёт всё сам.',
+        '“Keep” first makes the panel sign in anew, to see the phone can still be reached. If the link is gone, do nothing: the phone puts it all back by itself.'),
+      keep: 'mobile_confirm', revert: 'mobile_revert',
+      after: () => { asking = false; turn++; drawn.delete(internet); drawn.delete(modem); load(); },
+    });
+  }
+  // A risky change comes back with the seconds left to keep it.
+  async function change(button, method, params, message) {
+    button.disabled = true;
+    const r = await act(method, params);
+    button.disabled = false;
+    if (gone) return r;
+    // a reading asked before the change says nothing about it
+    turn++;
+    drawn.delete(internet);
+    drawn.delete(modem);
+    if (r && r.problem) toast(T('Сохранено, но подключиться не получилось: ', 'Saved, but it did not connect: ') + r.problem, true);
+    else if (r && r.pending != null) keep(r.pending);
+    else if (r) toast(message);
+    load();
+    return r;
+  }
+
+  const says = s => ({
+    'no-modem': ['.bad', T('Модема не видно', 'No modem is seen'), T('Так бывает около минуты после смены слота. Если не проходит, перезагрузи телефон.', 'This lasts about a minute after a change of slots. If it stays, reboot the phone.')],
+    'no-sim': ['', T('SIM-карты нет', 'No SIM card'), T('Это обычное состояние. Вставь SIM в лоток; если телефон не увидит её за минуту, выбери другой слот или перезагрузи телефон.', 'An ordinary state. Put a SIM in the tray; if the phone does not see it within a minute, choose the other slot or reboot the phone.')],
+    'sim-error': ['.bad', T('SIM-карта не читается', 'The SIM cannot be read'), T('Переставь карту и проверь её в другом телефоне.', 'Seat the card again and try it in another phone.')],
+    pin: ['.warn', T('SIM ждёт PIN-код', 'The SIM wants its PIN'), T('Телефон PIN не запоминает и после перезагрузки спросит снова, а до того интернета по SIM нет. Для резерва лучше отключить запрос PIN в другом телефоне.',
+      'The phone does not keep the PIN and will ask again after a reboot; until then there is no internet over the SIM. For a reserve, better switch the PIN request off in another phone.')],
+    puk: ['.bad', T('SIM заблокирована, нужен PUK', 'The SIM is blocked and wants its PUK'), T('PUK есть на держателе карты или у оператора. Введи его в обычном телефоне, панель PUK не принимает.', 'The PUK is on the card’s holder or with the operator. Enter it in an ordinary phone, the panel does not take it.')],
+    locked: ['.bad', T('Карта или модем заблокированы другим кодом', 'The card or modem is locked with another code'), T('С панели такой код не ввести.', 'The panel cannot enter such a code.')],
+    off: ['', T('Радио модема выключено', 'The modem’s radio is off'), ''],
+    starting: ['.warn', T('Модем включается', 'The modem is starting'), ''],
+    searching: ['.warn', T('Ищет сеть', 'Searching for a network'), T('Если долго: слабый сигнал или карта не активирована.', 'If it takes long: weak signal, or the card is not activated.')],
+    refused: ['.bad', T('Сеть не принимает эту SIM', 'The network refuses this SIM'), T('Проверь, активна ли карта и оплачен ли тариф.', 'See that the card is active and paid for.') + (s.rejected ? T(' Причина от сети: ', ' The network’s reason: ') + s.rejected : '')],
+    home: ['.good', T('В домашней сети', 'Registered at home'), ''],
+    roaming: ['.warn', T('В роуминге', 'Roaming'), s.profile && !s.profile.roaming ? T('Интернет в роуминге запрещён настройкой и не подключится.', 'Internet while roaming is not allowed by the setting and will not connect.') : T('Интернет в роуминге может стоить дорого.', 'Internet while roaming can be expensive.')],
+    failed: ['.bad', T('Модем не работает', 'The modem has failed'), T('Перезагрузи телефон.', 'Reboot the phone.')],
+  })[s.phase];
+
+  const showStatus = s => {
+    const [dot, title, hint] = says(s), link = s.link;
+    fill(status,
+      h('h2', h('span.state', h('span.dot' + dot), title)), hint && h('p.muted', hint),
+      facts([
+        [T('Интернет телефона сейчас идёт', 'The phone’s internet goes'), ({ wifi: T('через Wi-Fi', 'over Wi-Fi'), sim: T('через SIM', 'over the SIM'), usb: T('через USB-кабель', 'over the USB cable'), other: T('другим путём (VPN или другой интерфейс)', 'another way (a VPN or another interface)') })[s.through] || T('никак: сети нет', 'nowhere: there is no network')],
+        [T('Интернет через SIM', 'Internet over the SIM'), link.up ? T('подключён', 'up') : T('не подключён', 'not up')],
+        s.operator && [T('Оператор', 'Operator'), s.operator],
+        s.generation && [T('Сеть', 'Network'), s.generation],
+        s.signal != null && [T('Сигнал', 'Signal'), h('div.row', h('div.meter', { style: 'width:120px' }, h('i', { style: `width:${s.signal}%` })), s.signal + ' %')],
+        link.addresses.length && [T('Адрес', 'Address'), link.addresses.join(', ')],
+        link.since && [T('Подключён с', 'Up since'), when(link.since)],
+        link.rx != null && [T('Трафик этого подключения', 'Traffic of this connection'), T('принято ', 'down ') + bytes(link.rx) + T(', отдано ', ', up ') + bytes(link.tx || 0)],
+        link.error && [T('Почему не подключился', 'Why it did not connect'), link.error],
+      ]));
+  };
+
+  const pinForm = s => {
+    if (s.phase !== 'pin') return null;
+    const pin = h('input', { type: 'password', inputmode: 'numeric', maxlength: 8, autocomplete: 'off', 'aria-label': 'PIN', placeholder: 'PIN' });
+    const send = h('button.primary', T('Ввести PIN', 'Send the PIN'));
+    return h('form', { style: 'margin-top:14px', onsubmit: e => {
+      e.preventDefault();
+      const value = pin.value;
+      pin.value = '';
+      if (value) change(send, 'mobile_pin', { pin: value }, T('PIN принят', 'The PIN was accepted'));
+    } }, h('p', s.tries != null ? T(`Осталось попыток: ${s.tries}. После последней неудачной понадобится PUK.`, `Tries left: ${s.tries}. After the last wrong one the PUK is needed.`) : T('Сколько попыток осталось, телефон не сказал.', 'The phone did not say how many tries are left.')),
+      h('div.row', pin, send));
+  };
+
+  const internetForm = s => {
+    const p = s.profile;
+    if (!p) return [h('p', T('На телефоне нет профиля mobile. Создать его можно в Консоли:', 'The phone has no “mobile” profile. The Console can make it:')), h('pre.mono', 'nmcli connection add type gsm con-name mobile ifname "*" autoconnect no')];
+    const names = { off: T('выключен', 'off'), reserve: T('резерв, когда нет Wi-Fi', 'a reserve when there is no Wi-Fi'), first: T('всегда в первую очередь', 'always first') };
+    const notes = {
+      off: '',
+      reserve: T('SIM подключена и ждёт, трафик идёт по ней, когда пропал сам Wi-Fi. Если роутер на связи, а интернета у него нет, перехода может не быть. По мобильной сети телефон никого не впускает: без Wi-Fi панель достанет его только через VPN.',
+        'The SIM stays connected and waits; traffic moves to it when the Wi-Fi itself is gone. With a router that is there but has no internet it may not move. Nothing gets in over the mobile network: without Wi-Fi the panel reaches the phone only through a VPN.'),
+      first: T('Весь интернет телефона идёт через SIM и расходует тариф. Выбрать можно, когда интернет через SIM уже подключён.', 'All the phone’s internet goes over the SIM and uses up the plan. Can be chosen once the SIM internet is up.'),
+    };
+    // the reserve is what to offer while it is off
+    let chosen = p.internet === 'off' ? 'reserve' : p.internet;
+    const radios = Object.keys(names).map(id => {
+      const box = h('input', { type: 'radio', name: 'sim-internet', disabled: id === 'first' && !s.link.up, onchange: () => { chosen = id; } });
+      box.checked = id === chosen;
+      return h('div', { style: 'margin-bottom:8px' }, h('label.check', box, names[id]), h('div.muted', notes[id]));
+    });
+    const roaming = check(p.internet !== 'off' && p.roaming);
+    const save = h('button.primary', T('Сохранить', 'Save'));
+    save.onclick = () => change(save, 'mobile_set', { internet: chosen, roaming: roaming.checked }, T('Сохранено', 'Saved'));
+    const connect = p.internet !== 'off' && !s.link.up && (s.phase === 'home' || s.phase === 'roaming') && h('button', T('Подключить сейчас', 'Connect now'));
+    if (connect) connect.onclick = () => change(connect, 'mobile_connect', {}, T('Подключено', 'Connected'));
+    return [h('p', T('Сейчас: ', 'Now: ') + names[p.internet]), radios,
+      h('p', { style: 'margin:12px 0' }, h('label.check', roaming, T('разрешить интернет в роуминге', 'allow internet while roaming'))),
+      h('div.row', save, connect)];
+  };
+
+  const apnForm = p => {
+    const name = h('input', { type: 'text', maxlength: 64, autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', value: p.apn, placeholder: T('APN: сам', 'APN: automatic'), 'aria-label': 'APN' });
+    const user = h('input', { type: 'text', maxlength: 64, autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', value: p.user, placeholder: T('имя', 'user'), 'aria-label': T('Имя пользователя', 'User name') });
+    const password = h('input', { type: 'password', maxlength: 64, autocomplete: 'new-password', placeholder: T('пароль', 'password'), 'aria-label': T('Пароль', 'Password') });
+    const save = h('button', T('Сохранить', 'Save'));
+    return h('form', { onsubmit: async e => {
+      e.preventDefault();
+      if (await change(save, 'mobile_apn', { apn: name.value.trim(), user: user.value, password: password.value }, T('Сохранено', 'Saved'))) password.value = '';
+    } },
+      h('p.muted', T('Обычно всё пусто: тогда сеть выбирает сама. Пароль не показывается; пустое поле при заданном имени оставляет сохранённый.', 'Usually all empty: the network then chooses by itself. The password is never shown; left empty beside a user name, the saved one stays.')),
+      h('div.row', name, user, password, save));
+  };
+
+  const modemForm = s => {
+    const power = h('button.small', s.radio ? T('Выключить', 'Turn off') : T('Включить', 'Turn on'));
+    power.onclick = () => change(power, 'mobile_radio', { on: !s.radio }, T('Готово', 'Done'));
+    const names = { auto: T('автоматически', 'automatic'), '4g': T('только 4G', '4G only'), '3g4g': T('4G или 3G, без 2G', '4G or 3G, no 2G'), '3g': T('только 3G', '3G only'), '2g': T('только 2G', '2G only') };
+    const choice = h('select', { 'aria-label': T('Тип сети', 'Network type'), disabled: !['home', 'roaming', 'searching', 'refused', 'off', 'starting'].includes(s.phase) },
+      !s.networks.some(n => n.id === s.network) && h('option', { value: '', selected: true }, T('как сейчас', 'as it is')),
+      s.networks.map(n => h('option', { value: n.id, selected: n.id === s.network }, names[n.name])));
+    choice.onchange = () => choice.value && change(choice, 'mobile_network', { network: choice.value }, T('Готово', 'Done'));
+    const slot = s.slots.length > 1 && h('select', { 'aria-label': T('Слот SIM', 'SIM slot') },
+      s.slot == null && h('option', { value: '', selected: true }, '?'),
+      s.slots.map((full, i) => h('option', { value: i + 1, selected: s.slot === i + 1 }, T(`слот ${i + 1}`, `slot ${i + 1}`) + (full ? T(', карта есть', ', has a card') : T(', карты не видно', ', no card seen')))));
+    if (slot) slot.onchange = () => slot.value && change(slot, 'mobile_slot', { slot: slot.value }, T('Готово', 'Done'));
+    return [
+      h('div.row.spread', h('span', T('Радио модема ', 'The modem’s radio is ') + (s.radio ? T('включено', 'on') : T('выключено', 'off'))), power),
+      s.networks.length > 0 && h('label.row', { style: 'margin-top:12px' }, h('span', T('Тип сети', 'Network type')), choice),
+      slot && h('label.row', { style: 'margin-top:12px' }, h('span', T('Активный слот', 'Active slot')), slot),
+      h('p.muted', { style: 'margin-top:10px' }, T('Wi-Fi работает в том же процессоре, что и модем. Поэтому выключение радио и смена слота сами отменятся, если их не подтвердить.', 'Wi-Fi runs in the same processor as the modem. So switching the radio off and changing the slot undo themselves unless kept.')),
+    ];
+  };
+
+  const askNumbers = () => {
+    const show = h('button', T('Показать номера', 'Show the numbers'));
+    show.onclick = async () => {
+      show.disabled = true;
+      const n = await act('mobile_numbers', {});
+      show.disabled = false;
+      if (!n || gone) return;
+      const value = v => h('span.mono', v || '–');
+      fill(numbers, facts([['IMEI', value(n.imei)], ['ICCID', value(n.iccid)], ['IMSI', value(n.imsi)], [T('Номер телефона', 'Phone number'), value(n.phone.join(', '))]]),
+        h('button', { style: 'margin-top:12px', onclick: () => fill(numbers, askNumbers()) }, T('Скрыть', 'Hide')));
+    };
+    return [h('p.muted', T('IMEI, ICCID, IMSI и номер телефона читаются только по кнопке.', 'IMEI, ICCID, IMSI and the phone number are read only when asked for.')), show];
+  };
+
+  function render(s) {
+    if (s.pending != null) keep(s.pending);
+    showStatus(s);
+    draw(card, [s.phase, s.tries], () => pinForm(s));
+    draw(internet, [s.profile && [s.profile.internet, s.profile.roaming], s.link.up, s.phase], () => internetForm(s));
+    draw(apn, s.profile && [s.profile.apn, s.profile.user], () => s.profile ? apnForm(s.profile) : h('p.muted', T('Нет профиля', 'No profile')));
+    draw(modem, [s.radio, s.phase, s.slot, s.slots, s.networks, s.network], () => modemForm(s));
+  }
+
+  // one reading at a time, and only while somebody is looking
+  async function load() {
+    if (reading) return;
+    reading = true;
+    const mine = turn;
+    try {
+      const s = await call('mobile');
+      if (!gone && mine === turn) render(s);
+    } catch (e) {
+      if (!gone && !(e instanceof Unauthorised)) fill(status, h('p.bad-text', plain(e.message)));
+    } finally {
+      reading = false;
+    }
+  }
+  const look = () => { if (!document.hidden) load(); };
+  const timer = setInterval(look, 5000);
+  document.addEventListener('visibilitychange', look);
+
+  fill(numbers, askNumbers());
+  fill(root, head(T('Сотовая связь', 'Mobile network'), T('Интернет через SIM-карту. Изменения требуют прав администратора.', 'Internet over the SIM card. Changes need administrator rights.')),
+    h('div.columns',
+      h('div.stack', panel(null, status, card), panel(T('Интернет через SIM', 'Internet over the SIM'), internet), panel(T('Номера', 'Numbers'), numbers)),
+      h('div.stack', panel(T('Модем', 'Modem'), modem), panel(T('Доступ оператора (APN)', 'Operator access (APN)'), apn))));
+  load();
+  return {
+    leave() {
+      gone = true;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', look);
+    },
+  };
 };
 
 PAGES.services = root => {
@@ -1817,6 +2083,7 @@ const ICONS = {
   battery: 'M3 8h15v8H3zM21 11v2M6 11v2M9 11v2',
   apps: 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9',
   network: 'M2 9a15 15 0 0 1 20 0M5 13a10 10 0 0 1 14 0M8.5 16.5a5 5 0 0 1 7 0M12 20h.01',
+  mobile: 'M4 20v-3M9 20v-7M14 20V9M19 20V4',
   ssh: 'M14.5 3.5a6 6 0 1 0 0 12 6 6 0 0 0 0-12zM10.3 13.7L3 21M6 18l2.5 2.5M16.5 8h.01',
   services: 'M4 5h16v5H4zM4 14h16v5H4zM7 7.5h.01M7 16.5h.01',
   processes: 'M3 12h4l3-8 4 16 3-8h4',
@@ -1826,7 +2093,7 @@ const ICONS = {
   system: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2',
 };
 const NAMES = () => ({
-  overview: T('Обзор', 'Overview'), hardware: T('Железо', 'Hardware'), battery: T('Батарея', 'Battery'), camera: T('Камера', 'Camera'), network: T('Сеть', 'Network'), ssh: 'SSH', services: T('Службы', 'Services'), apps: T('Мои программы', 'My programs'),
+  overview: T('Обзор', 'Overview'), hardware: T('Железо', 'Hardware'), battery: T('Батарея', 'Battery'), camera: T('Камера', 'Camera'), network: T('Сеть', 'Network'), mobile: T('Сотовая связь', 'Mobile network'), ssh: 'SSH', services: T('Службы', 'Services'), apps: T('Мои программы', 'My programs'),
   processes: T('Процессы', 'Processes'), logs: T('Журнал', 'Logs'), console: T('Консоль', 'Console'), kernel: T('Ядро', 'Kernel'), system: T('Система', 'System'),
 });
 

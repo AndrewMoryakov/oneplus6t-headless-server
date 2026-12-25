@@ -6,7 +6,8 @@ screen.
 
 - **Overview**: a schematic of the phone's insides coloured by temperature,
   load, memory, network, Wi-Fi signal, and what needs attention
-- **Hardware**: cores, temperature sensors, battery and charger, coprocessors,
+- **Hardware**: switches for USB, touch, Bluetooth and NFC (with [phone-parts](../parts)),
+  cores, temperature sensors, battery and charger, coprocessors,
   flash LEDs and backlight
 - **Battery**: charge and power over hours or days from the phone's own
   records, time left when there is enough to judge by, the level at which the
@@ -27,6 +28,12 @@ screen.
   (see `buttons/`): choose and hear a set of sounds, and let the camera get ready before
   the press instead of after it
 - **Network**: interfaces, Wi-Fi scan, join and forget, listening ports
+- **Mobile network**: what the SIM is doing (none, PIN, PUK, searching, home,
+  roaming, refused), operator, signal, address and traffic, and whether the
+  phone goes out over Wi-Fi or the SIM. Settings of the NetworkManager profile
+  `mobile`: off, a reserve for when Wi-Fi is gone, or always first; roaming;
+  APN, user and password; network type, SIM slot, radio, PIN. IMEI, ICCID,
+  IMSI and the number are shown only on request
 - **SSH**: sign-in settings, authorized keys, who is connected, sign-in history,
   the phone user's password
 - **Services, processes, logs**
@@ -65,7 +72,7 @@ The panel does keep a few files on the phone:
 | `/etc/nftables.d/60_phone_panel.nft` | ports opened on the page |
 | `/etc/systemd/system/phone-panel-app-*` and `/etc/phone-panel/apps/` | your own programs |
 | `/etc/apk/repositories.panel-orig` | the repository list from before a mirror change |
-| `/var/lib/phone-panel/` | what is needed to undo an unconfirmed change |
+| `/var/lib/phone-panel/` | what is needed to undo an unconfirmed change, for a mobile one a copy of the `mobile` profile |
 | `/etc/systemd/system/phone-panel-*-boot.service` | undoes it at boot if the phone restarted first |
 | `90-phone-panel.conf` files | kernel settings saved across reboots |
 
@@ -204,11 +211,19 @@ The screen is dead, so losing the network means pressing buttons or reflashing.
   rule that blocks, and closes only ports it opened itself.
 - A program added on the page runs as the phone's user unless you choose root.
   Its command is not written to the panel's log.
+- A mobile change that could cut the way to the phone (always first, radio off,
+  another SIM slot, any change while the SIM is the only way out) is undone
+  after 90 seconds unless kept, the same way. NetworkManager is not restarted
+  and the Wi-Fi profile is not touched. Nothing of the modem but its radio, card
+  and network type is changed, since the Wi-Fi firmware runs beside it.
+- A SIM PIN is sent to the card and not kept: after a reboot it is asked for
+  again. With one try left the page asks before sending.
 - The panel does not change the SSH port and does not turn key sign-in off. It
   refuses to remove the key it signs in with or to close its own connection.
 - Sign-ins, wrong PINs, admin unlocks and changes are written to the panel's log
-  with the address and browser they came from. PINs, passwords and console
-  commands are not logged.
+  with the address and browser they came from. A change that was tried and went
+  wrong is there too, marked "failed", "link lost" or "no answer in time", without
+  the error's text. PINs, passwords and console commands are not logged.
 - Stopping what keeps the phone reachable (SSH, the USB network, NetworkManager,
   the Wi-Fi helpers) requires typing its name, also when one of its processes is
   ended on the Processes page.
@@ -216,10 +231,20 @@ The screen is dead, so losing the network means pressing buttons or reflashing.
   is never stopped half-way: it runs as a system unit of its own, so it goes on
   when the link drops or the panel restarts. One such change at a time, and no
   restart from the panel meanwhile. `/var/log/apk.log` has the outcome.
+  Switching the package mirror runs the same way, and puts the old list back by
+  itself if the new one does not work out.
+- A photo taken from the page runs in a unit of its own too, so it is finished
+  even if the rights are closed or the panel restarts meanwhile. Its unit is
+  stopped after 220 seconds.
 - Removing a package first shows everything that goes with it, and is refused if
-  that includes what the phone needs to start or to stay on the network.
+  that includes what the phone needs to start or to stay on the network. Such a
+  package is not installed from the page either: asking `apk` for it by name
+  drops the version it is held at.
 - Kernel changes last until reboot unless you tick "Keep after reboot". Saved
   lines go to `90-phone-panel.conf` files and can be removed from the page.
+  While the economical or performance power mode is at work, the processor's
+  governor and frequency limits and the boost of real-time threads are not
+  changed from the page: the mode would overwrite them. Choose balanced first.
 
 ## What is tested
 
@@ -245,6 +270,10 @@ and not yet over USB:
 - the pages in headless Firefox at desktop width, the battery and program
   pages at phone width too.
 
+The mobile page has not been used with a SIM card. Its reading of `mmcli` is
+tested on a real answer without a card and on made-up ones; that of `nmcli` and
+the routes on made-up ones only. No change it makes has been run on a phone.
+
 Known not to work: with the screen off, the kernel refused a new value for the
 screen backlight.
 
@@ -263,7 +292,9 @@ Swiping with a finger has not been tried on a real touch screen.
 
 Not tested: USB, anything across a real reboot, reboot and power off, a program
 run as root or on a calendar time actually firing, joining or forgetting a Wi-Fi
-network, turning Wi-Fi off, upgrading the whole system, switching the
+network, turning Wi-Fi off, upgrading the whole system, a photo from the page in
+its own unit, a mirror switch inside the package unit (the list above was run
+with the earlier way), switching the
 graphical shell off, turning password sign-in off (only the refusal without
 typed confirmation). The phone has not been run down to the level where it
 powers itself off.

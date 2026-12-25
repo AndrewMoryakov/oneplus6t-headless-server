@@ -151,10 +151,14 @@ fn wifi_now() -> R {
 }
 
 fn failed_units() -> R {
-    cached(&FAILED, 20.0, || {
-        let done = run(&["systemctl", "--failed", "--no-legend", "--plain"], 10)?;
-        Ok(json!(done.out.lines().filter_map(|l| l.split_whitespace().next()).collect::<Vec<_>>()))
-    })
+    cached(&FAILED, 20.0, || failed_by("systemctl"))
+}
+
+/// A system without systemd has no failed services to tell of: an error here would fail the whole reading, and the
+/// server drops the connection over that.
+fn failed_by(systemctl: &str) -> R {
+    let Ok(done) = run(&[systemctl, "--failed", "--no-legend", "--plain"], 10) else { return Ok(json!([])) };
+    Ok(json!(done.out.lines().filter_map(|l| l.split_whitespace().next()).collect::<Vec<_>>()))
 }
 
 fn disk() -> Value {
@@ -223,6 +227,8 @@ pub fn metrics(_: &Value) -> R {
         "pressure": pressure,
         "failed": failed_units()?,
         "nosuspend": exists(&nosuspend_path()),
+        // only sxmo puts an idle phone to sleep by itself
+        "sxmo": exists("/etc/modprobe.d/sxmo.conf") || exists("/usr/share/sxmo"),
     }))
 }
 
@@ -499,6 +505,11 @@ mod tests {
         assert_eq!(unit_of("0::/system.slice/rmtfs.service\n"), "rmtfs.service");
         assert_eq!(unit_of("0::/user.slice/user-10000.slice/session-5.scope\n"), "");
         assert!(re(crate::manage::PROTECTED_UNITS).is_match(&unit_of("0::/system.slice/wpa_supplicant.service\n")));
+    }
+
+    #[test]
+    fn without_systemctl_nothing_has_failed() {
+        assert_eq!(failed_by("/no/such/systemctl"), Ok(json!([])));
     }
 
     #[test]

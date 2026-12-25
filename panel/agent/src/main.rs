@@ -7,7 +7,9 @@ mod camera;
 mod live;
 mod manage;
 mod mirror;
+mod mobile;
 mod modes;
+mod parts;
 mod revert;
 mod sounds;
 mod ssh;
@@ -47,6 +49,11 @@ const METHODS: &[(&str, Method)] = &[
     ("sounds", sounds::sounds), ("sounds_set", sounds::sounds_set), ("sounds_play", sounds::sounds_play),
     ("keys_prepare", sounds::keys_prepare),
     ("modes", modes::modes), ("mode_set", modes::mode_set),
+    ("parts", parts::parts), ("part_set", parts::part_set),
+    ("mobile", mobile::mobile), ("mobile_numbers", mobile::mobile_numbers), ("mobile_set", mobile::mobile_set),
+    ("mobile_apn", mobile::mobile_apn), ("mobile_connect", mobile::mobile_connect), ("mobile_network", mobile::mobile_network),
+    ("mobile_radio", mobile::mobile_radio), ("mobile_slot", mobile::mobile_slot), ("mobile_pin", mobile::mobile_pin),
+    ("mobile_confirm", mobile::mobile_confirm), ("mobile_revert", mobile::mobile_revert),
     ("mirrors", mirror::mirrors), ("mirror_test", mirror::mirror_test), ("mirror_set", mirror::mirror_set),
     ("mirror_restore", mirror::mirror_restore),
 ];

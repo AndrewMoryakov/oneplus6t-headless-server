@@ -1,9 +1,8 @@
 //! The three power modes. They belong to a program of their own, phone-mode (see mode/ in this repository). It keeps the
 //! chosen one in KEPT and the one at work in APPLIED; they differ while performance waits for a charger. Chosen with
 //! "anyway", the second word of KEPT, it does not wait. The slider on the side changes them too, so they are read all the time.
-use crate::util::{confirmed, need_root, run, s, tail, R};
+use crate::util::{confirmed, need_root, owned_by_root, run, s, tail, R};
 use serde_json::{json, Value};
-use std::os::unix::fs::MetadataExt;
 
 const PROGRAM: &str = "/usr/local/bin/phone-mode";
 const KEPT: &str = "/etc/phone-mode/mode";
@@ -39,11 +38,7 @@ pub fn mode_set(params: &Value) -> R {
     if !MODES.contains(&mode.as_str()) {
         return Err("no such mode".into());
     }
-    // it runs as root: nobody else may be able to change it
-    let meta = std::fs::metadata(PROGRAM).map_err(|_| "the program for the modes is not installed")?;
-    if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-        return Err("the program for the modes must belong to root and be writable by root only".into());
-    }
+    owned_by_root(PROGRAM)?;
     let mut command = vec![PROGRAM, "set", &mode];
     if mode == "performance" && params["anyway"] == true {
         confirmed(params, "performance", "battery")?;

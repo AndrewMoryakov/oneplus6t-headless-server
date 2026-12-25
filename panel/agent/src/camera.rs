@@ -4,8 +4,9 @@
 //! If it can light up the dark, a file "lamp" beside it says when: "off", "focus" (while the lens looks) or "picture"
 //! (to the end of the picture). The page changes the word; without the file it offers no such choice.
 //! The page shows the photos as a grid of small pictures, see thumbs.rs.
+use crate::manage::own_unit;
 use crate::thumbs;
-use crate::util::{confirmed, home, need_root, re, run, s, tail, R};
+use crate::util::{confirmed, home, need_root, random, re, run, s, tail, R};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -96,6 +97,19 @@ pub fn camera(_: &Value) -> R {
         "ways": ways().iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>()}))
 }
 
+/// A picture is taken in a unit of its own: as a child of the SSH session it dies with it (Lock, signing out, a restart
+/// of the panel), the picture is lost and the lamp may stay lit. The name is new each time, so that it is photo.sh that
+/// answers "busy". At the time limit the whole unit is stopped, so that nothing goes on beside the next picture.
+fn shot(way: &str, number: u64) -> Vec<String> {
+    // an empty name lets the program choose one
+    let mut args = vec!["sh", PROGRAM];
+    if !way.is_empty() {
+        args.extend(["", way]);
+    }
+    own_unit(&format!("phone-panel-photo-{number}.service"), "Photo asked for in the phone panel",
+        &["RuntimeMaxSec=220", "TimeoutStopSec=5"], "/root", &args)
+}
+
 pub fn camera_shoot(params: &Value) -> R {
     need_root()?;
     let way = s(params, "way");
@@ -107,8 +121,9 @@ pub fn camera_shoot(params: &Value) -> R {
     if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
         return Err("the camera program must belong to root and be writable by root only".into());
     }
-    // an empty name lets the program choose one
-    let done = if way.is_empty() { run(&["sh", PROGRAM], 220)? } else { run(&["sh", PROGRAM, "", &way], 220)? };
+    let words = shot(&way, u64::from_le_bytes(random()?));
+    // longer than the unit may run, shorter than the server waits
+    let done = run(&words.iter().map(String::as_str).collect::<Vec<_>>(), 228)?;
     let last = done.out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     if let Some(name) = last.strip_prefix("photo ").and_then(|p| Path::new(p).file_name()).and_then(|n| n.to_str()) {
         valid_name(name)?;
@@ -153,6 +168,17 @@ mod tests {
         for bad in ["", "../x.jpg", "a/b.jpg", ".jpg", "x.png", "x.jpg\n", "x.jpg.sh"] {
             assert!(valid_name(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_photo_is_taken_in_a_unit_of_its_own() {
+        let words = shot("light", 7).join(" ");
+        assert!(words.starts_with("systemd-run "), "{words}");
+        for part in [" --unit phone-panel-photo-7.service ", " --property RuntimeMaxSec=220 ", " --property TimeoutStopSec=5 "] {
+            assert!(words.contains(part), "{words}");
+        }
+        assert!(words.ends_with(&format!(" -- sh {PROGRAM}  light")), "{words}");
+        assert!(shot("", 8).join(" ").ends_with(&format!(" -- sh {PROGRAM}")));
     }
 
     #[test]
