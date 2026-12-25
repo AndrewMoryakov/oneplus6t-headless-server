@@ -6,6 +6,8 @@ After=systemd-udev-settle.service
 ExecStart=/usr/local/bin/phone-buttons
 Restart=always
 RestartSec=3
+# 78: this phone has no power or volume key by these names. The program took none and would find none again
+RestartPreventExitStatus=78
 # the first picture after a boot starts things that must outlive this service
 KillMode=process
 

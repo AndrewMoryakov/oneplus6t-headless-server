@@ -10,6 +10,7 @@
 //! phone-buttons prepare [on|off]: "off" has the camera set up everything when it opens, so a picture begins right after the
 //! press; "on" (the default) sets it up and lets it settle after the press.
 //! phone-buttons sleep [on|off]: whether holding power puts the phone to sleep. Off by default: asleep it answers nobody.
+//! With the camera driver loaded it stays awake all the same, unless the file says "on camera" (written by hand, for a trial).
 //! phone-buttons themes | theme ID | play ID: list the sets of sounds, choose one, play a few of its sounds.
 //! phone-buttons stay [on|off]: "on" keeps the camera open after a picture, the pictures are developed meanwhile; "off" is
 //! the default.
@@ -36,6 +37,15 @@ const SOUNDS: &str = "/run/phone-buttons";
 const THEME: &str = "/etc/phone-buttons/theme";
 const PREPARE: &str = "/etc/phone-buttons/prepare";
 const SLEEP: &str = "/etc/phone-buttons/sleep";
+/// Loaded by the first photo and there until a restart. It has no code for sleep, and sleep with it was never tried
+const CAMERA_DRIVER: &str = "/sys/module/spectra_camera";
+/// The camera makes it before it lights the lamp; it is removed when the lamp is put out
+const LAMP_MARK: &str = "/run/a11/data/lamp-lit";
+const LEDS: &str = "/sys/class/leds";
+/// The power key and the volume keys of this phone
+const KEYS: [&str; 2] = ["pm8941_pwrkey", "Volume keys"];
+/// Systemd does not start the program again after this exit (RestartPreventExitStatus in the unit)
+const NO_KEYS: i32 = 78;
 /// photo.sh holds this while a picture is being taken and processed
 const PHOTO_LOCK: &str = "/run/phone-photo.lock";
 /// Goes up by one each time the phone has slept, whoever put it to sleep
@@ -78,14 +88,21 @@ fn device(name: &str, write: bool) -> Option<File> {
     }
     None
 }
-fn grabbed(name: &str) -> File {
-    loop {
-        if let Some(f) = device(name, false) {
-            if unsafe { ioctl(f.as_raw_fd(), 0x4004_4590, 1i32) } == 0 { return f }
-        }
-        println!("no {name} yet");
-        std::thread::sleep(Duration::from_secs(2));
+/// Power and volume, both grabbed or neither: a power key held by a program that cannot go on is dead. None: one of the
+/// two is not there
+fn claim<T>(mut find: impl FnMut(&str) -> Option<T>, mut grab: impl FnMut(&T) -> bool, mut wait: impl FnMut()) -> Option<[T; 2]> {
+    let (mut missing, mut told) = (0, false);
+    // at a start of the phone the devices may come late: they get a minute
+    while missing < 30 {
+        if let [Some(power), Some(volume)] = KEYS.map(&mut find) {
+            // closing a file lets its key go, so a refusal of the second frees the first
+            if grab(&power) && grab(&volume) { return Some([power, volume]) }
+            if !told { println!("the keys are held by another program, waiting"); told = true }
+            missing = 0;
+        } else { missing += 1 }
+        wait();
     }
+    None
 }
 
 /// The slider, if the phone has one. Opening it may report the place it stands at: that is read away, the kept mode holds
@@ -97,6 +114,14 @@ fn slider() -> Option<File> {
     while unsafe { poll(fd.as_mut_ptr(), 1, 0) } > 0 && f.read(&mut b).is_ok_and(|n| n > 0) {}
     Some(f)
 }
+/// Where the slider stands, 0 at the top; asking leaves its events alone
+fn place() -> Option<usize> {
+    let f = device("Alert slider", false)?;
+    let mut info = [0i32; 6]; // struct input_absinfo
+    (unsafe { ioctl(f.as_raw_fd(), 0x8018_4562u32 as i32, info.as_mut_ptr()) } == 0 && (0..3).contains(&info[0])).then_some(info[0] as usize)
+}
+/// What to apply after a sleep: a place the slider has been moved to. Unmoved, what the panel chose holds
+fn moved(before: Option<usize>, after: Option<usize>) -> Option<usize> { after.filter(|a| before.is_some_and(|b| b != *a)) }
 /// The last thing touched decides, the slider or the panel
 fn mode(place: usize) {
     let (name, pulses) = MODES[place];
@@ -150,8 +175,12 @@ fn keep(file: &str, value: &str) -> Result<(), String> {
     std::fs::create_dir_all("/etc/phone-buttons").and_then(|_| std::fs::write(&new, format!("{value}\n"))).and_then(|_| std::fs::rename(&new, file)).map_err(|e| e.to_string())
 }
 fn prepares() -> bool { std::fs::read_to_string(PREPARE).map_or(true, |t| t.trim() != "off") }
-/// Only an explicit "on": a phone that cannot be read from must stay reachable
-fn sleeps() -> bool { std::fs::read_to_string(SLEEP).is_ok_and(|t| t.trim() == "on") }
+/// Only an explicit "on": a phone that cannot be read from must stay reachable. "on camera" is on too
+fn sleep_word() -> String { std::fs::read_to_string(SLEEP).unwrap_or_default().trim().to_owned() }
+fn switched_on(word: &str) -> bool { matches!(word, "on" | "on camera") }
+fn sleeps() -> bool { switched_on(&sleep_word()) }
+/// Why the phone, sleep switched on by this word, still must not sleep with what it has loaded
+fn unfit(driver: bool, word: &str) -> Option<&'static str> { (driver && word != "on camera").then_some("the camera driver is loaded and has no code for sleep") }
 fn stays() -> bool { std::fs::read_to_string(STAY).map_or(false, |t| t.trim() == "on") }
 /// Opening, shot, closing and four volume levels of a set, through the phone's speaker at its present volume
 fn demo(id: &str) -> Result<(), String> {
@@ -214,7 +243,8 @@ impl Shot {
         if self.stay && l.starts_with("error: ") && l != BUSY { buzz(&[60, 60, 60]) }
     }
 }
-struct Camera { open: bool, want: bool, shot: Option<Shot>, last: Instant, failed: u32, after: Instant }
+/// `others`: somebody else's picture, the panel's for one, holds the camera
+struct Camera { open: bool, want: bool, shot: Option<Shot>, last: Instant, failed: u32, after: Instant, others: bool }
 fn mark(n: &str) -> String { format!("{SHOT_DIR}/f.{n}") }
 fn exists(n: &str) -> bool { std::path::Path::new(&mark(n)).exists() }
 impl Camera {
@@ -236,16 +266,18 @@ impl Camera {
         self.open = !self.open;
         println!("camera {}", if self.open { "opens" } else { "closes" });
         audio.play(if self.open { "open" } else { "close" });
-        (self.want, self.failed, self.last) = (false, 0, Instant::now());
+        (self.want, self.failed, self.last, self.others) = (false, 0, Instant::now(), false);
         self.after = Instant::now();
     }
-    /// Before the camera is ready a press is kept; while the last picture is being worked on, two short buzzes say "not yet"
+    /// Before the camera is ready a press is kept; while the last picture is being worked on, or somebody else's holds the
+    /// camera, two short buzzes say "not yet"
     fn press(&mut self) {
         self.last = Instant::now();
         match &self.shot {
             Some(s) if s.go => if s.taken { buzz(&[20, 20]) },
             // a press kept now would take a picture many seconds later
-            Some(s) if s.stay && (s.stopped || exists("full")) => buzz(&[20, 20]),
+            Some(s) if s.busy || s.stay && (s.stopped || exists("full")) => buzz(&[20, 20]),
+            _ if self.others => buzz(&[20, 20]),
             _ => self.want = true
         }
     }
@@ -269,12 +301,16 @@ impl Camera {
         if s.go && !s.shutter && exists("shutter") { s.shutter = true; println!("shutter {:.2} s after the press reached it", s.begun.elapsed().as_secs_f32()); audio.play("shutter") }
         if s.shutter && !s.taken && exists("taken") { s.taken = true; self.last = Instant::now(); println!("taken after {:.2} s", s.begun.elapsed().as_secs_f32()); buzz(&[70]) }
         while let Ok(l) = s.lines.try_recv() { s.heard(&l) }
+        // a refused photo.sh is gone at once: one that is ready, or still there after a second, has the camera itself
+        if !s.busy && (s.ready || s.begun.elapsed() > Duration::from_secs(1)) { self.others = false }
         if let Ok(Some(_)) = s.child.try_wait() {
             while let Ok(l) = s.lines.recv() { s.heard(&l) } // to the end of its output
-            if s.busy { self.after = Instant::now() + Duration::from_secs(1) } // somebody else is shooting: wait for them
+            // somebody else is shooting: wait for them, and keep no press for the time after
+            if s.busy { self.after = Instant::now() + Duration::from_secs(1); self.others = true; if std::mem::take(&mut self.want) { buzz(&[20, 20]) } }
             else if s.saved { self.failed = 0 } else if s.go { println!("no picture"); buzz(&[60, 60, 60]); self.failed += 1 } else if self.open && !s.stopped { self.failed += 1 }
             if !s.busy { self.last = self.last.max(Instant::now() - REST / 2) }
             self.shot = None;
+            unlight(LAMP_MARK, LEDS, PHOTO_LOCK); // it may have been killed
         }
     }
 }
@@ -336,9 +372,22 @@ fn in_use(lines: &[String]) -> Option<&'static str> {
     (sessions > panels).then_some("somebody is logged in over SSH")
 }
 /// The lock of the camera, held over a sleep so that no picture can begin while the phone goes down
-fn photo_lock() -> Option<File> {
-    let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(PHOTO_LOCK).ok()?;
+fn photo_lock() -> Option<File> { lock_at(PHOTO_LOCK) }
+fn lock_at(path: &str) -> Option<File> {
+    let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path).ok()?;
     (unsafe { flock(f.as_raw_fd(), 2 | 4) } == 0).then_some(f)
+}
+/// A lamp left lit by a camera that died: the camera's mark is there and nobody holds the camera. A lamp lit by hand, in
+/// the panel, has no mark and stays
+fn unlight(mark: &str, leds: &str, lock: &str) {
+    if !std::path::Path::new(mark).exists() { return }
+    // held while the lamp goes out: no camera begins to use it meanwhile
+    let Some(_held) = lock_at(lock) else { return };
+    for led in std::fs::read_dir(leds).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(":flash")) {
+        let _ = std::fs::write(led.path().join("brightness"), "0");
+    }
+    let _ = std::fs::remove_file(mark);
+    println!("the camera left the lamp on: switched off");
 }
 fn refuse(audio: &mut Audio, why: &str) {
     println!("stays awake: {why}");
@@ -378,6 +427,7 @@ fn woken(mut down: impl FnMut() -> bool, mut touched: impl FnMut() -> bool, hold
 }
 /// Announced first, and a key pressed during the announcement calls it off. Returns when the phone is awake again.
 fn sleep(audio: &mut Audio, keys: &mut [File], test: bool) {
+    if let Some(why) = unfit(std::path::Path::new(CAMERA_DRIVER).exists(), &sleep_word()) { return refuse(audio, why) }
     if let Some(why) = in_use(&processes()) { return refuse(audio, why) }
     let Some(_held) = photo_lock() else { return refuse(audio, "a picture is being taken") };
     println!("falls asleep");
@@ -387,7 +437,7 @@ fn sleep(audio: &mut Audio, keys: &mut [File], test: bool) {
     if any_key(keys, Duration::from_millis(1500)) { return println!("stays awake: a key was pressed") }
     if let Some(why) = in_use(&processes()) { return refuse(audio, why) } // somebody may have logged in meanwhile
     // a second handle: asking a device for its keys throws the waiting key events of the same handle away
-    let Some(state) = device("pm8941_pwrkey", false) else { return refuse(audio, "the power key cannot be read") };
+    let Some(state) = device(KEYS[0], false) else { return refuse(audio, "the power key cannot be read") };
     loop {
         // s2idle; the write comes back after the wake
         if let Err(e) = std::fs::write("/sys/power/state", "mem") { return refuse(audio, &format!("the kernel did not sleep: {e}")) }
@@ -446,15 +496,23 @@ fn main() {
         _ => {}
     }
     write_sounds(SOUNDS).unwrap();
+    // before the keys: it matters without them too
+    unlight(LAMP_MARK, LEDS, PHOTO_LOCK);
     // test: keys come as words "power", "hold", "release", "up", "down", "top", "middle", "bottom" from standard input, the real ones stay with the shell
     let test = a.get(1).map(String::as_str) == Some("test");
-    let mut keys: Vec<File> = if test { vec![File::open("/dev/stdin").unwrap()] } else { vec![grabbed("pm8941_pwrkey"), grabbed("Volume keys")] };
+    let mut keys: Vec<File> = if test { vec![File::open("/dev/stdin").unwrap()] } else {
+        let grab = |f: &File| unsafe { ioctl(f.as_raw_fd(), 0x4004_4590, 1i32) } == 0;
+        match claim(|name| device(name, false), grab, || std::thread::sleep(Duration::from_secs(2))) {
+            Some(both) => both.into(),
+            None => { println!("no {} or no {} on this phone: no key is taken, leaving", KEYS[0], KEYS[1]); std::process::exit(NO_KEYS) }
+        }
+    };
     if !test { keys.extend(slider()) }
     println!("listening");
     // a camera left waiting by an earlier run of this program would stay on for minutes and keep the next one out
     if exists("wait") && (!exists("go") || exists("stay")) { println!("closing a camera left open"); let _ = File::create(mark("stop")); }
     let mut audio = Audio { sink: SPEAKER, level: 8, checked: None };
-    let mut camera = Camera { open: false, want: false, shot: None, last: Instant::now(), failed: 0, after: Instant::now() };
+    let mut camera = Camera { open: false, want: false, shot: None, last: Instant::now(), failed: 0, after: Instant::now(), others: false };
     let (mut power, mut stepped, begun) = (Power::default(), Instant::now(), Instant::now());
     let slept = || std::fs::read_to_string(SLEPT).unwrap_or_default();
     let (mut sleeps_seen, mut woke) = (slept(), None::<Instant>);
@@ -511,7 +569,13 @@ fn main() {
                 Press::Armed if sleeps() => buzz(&[120]),
                 Press::Held if sleeps() && at_work => refuse(&mut audio, "the camera is at work"),
                 // the key is up again here: letting go after the sleep would wake the phone at once
-                Press::Held if sleeps() => sleep(&mut audio, &mut keys, test),
+                Press::Held if sleeps() => {
+                    let was = place();
+                    sleep(&mut audio, &mut keys, test);
+                    // what the slider said meanwhile was read and thrown away, or waits: where it stands now counts, if moved
+                    if let Some(slider) = keys.get_mut(2..) { any_key(slider, Duration::ZERO); }
+                    if let Some(p) = moved(was, place()) { mode(p) }
+                }
                 Press::TooLong if sleeps() => buzz(&[20, 20]),
                 _ => {}
             }
@@ -581,6 +645,92 @@ mod tests {
         // the panel with admin rights: its agent runs from /run
         assert!(in_use(&lines(&["sshd-session: user@notty ", "/run/phone-panel/pp-agent.0123 "])).is_some());
         assert!(in_use(&lines(&["/sbin/apk upgrade "])).is_some());
+    }
+
+    #[test]
+    fn sleep_with_the_camera_driver_needs_its_own_words() {
+        assert!(switched_on("on") && switched_on("on camera") && !switched_on("off") && !switched_on(""));
+        assert!(unfit(true, "on").is_some());
+        assert_eq!(unfit(true, "on camera"), None);
+        assert_eq!(unfit(false, "on"), None);
+        assert_eq!(unfit(false, "on camera"), None);
+    }
+
+    #[test]
+    fn only_a_moved_slider_is_applied_after_a_sleep() {
+        assert_eq!(moved(Some(0), Some(2)), Some(2));
+        assert_eq!(moved(Some(1), Some(1)), None); // what the panel chose holds
+        assert_eq!(moved(None, Some(1)), None);
+        assert_eq!(moved(Some(1), None), None);
+    }
+
+    #[test]
+    fn keys_are_taken_both_or_neither() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        /// A device that lets its grab go when it is closed
+        struct Dev(String, Rc<RefCell<Vec<String>>>);
+        impl Drop for Dev { fn drop(&mut self) { self.1.borrow_mut().retain(|n| *n != self.0) } }
+        let held = Rc::new(RefCell::new(vec![]));
+        let grab = |d: &Dev| { d.1.borrow_mut().push(d.0.clone()); true };
+        // no volume keys: nothing is ever grabbed, and it ends
+        let mut grabs = 0;
+        let found = claim(|n| (n == KEYS[0]).then(|| Dev(n.into(), held.clone())), |d| { grabs += 1; grab(d) }, || ());
+        assert!(found.is_none() && grabs == 0);
+        // the volume keys come late and are refused once: the power key is not kept while waiting
+        let (round, refused) = (Cell::new(0), Cell::new(false));
+        let found = claim(|n| (n == KEYS[0] || round.get() > 2).then(|| Dev(n.into(), held.clone())),
+            |d| if d.0 == KEYS[1] && !refused.replace(true) { false } else { grab(d) },
+            || { assert!(held.borrow().is_empty()); round.set(round.get() + 1) });
+        assert!(found.is_some());
+        assert_eq!(*held.borrow(), KEYS);
+    }
+
+    #[test]
+    fn a_press_is_not_kept_while_somebody_else_holds_the_camera() {
+        let shot = |program: &[&str], says: Option<&str>, age| {
+            let (tx, lines) = std::sync::mpsc::channel();
+            if let Some(l) = says { tx.send(l.to_string()).unwrap() }
+            let child = Command::new(program[0]).args(&program[1..]).spawn().unwrap();
+            Shot { child, lines, begun: Instant::now() - ms(age), ready: false, go: false, shutter: false, taken: false, saved: false, stopped: false, busy: false, stay: false }
+        };
+        let mut audio = Audio { sink: SPEAKER, level: 0, checked: None };
+        // pressed before anybody knew: dropped when the camera turns out to be taken
+        let mut camera = Camera { open: true, want: true, shot: Some(shot(&["true"], Some(BUSY), 0)), last: Instant::now(), failed: 0, after: Instant::now(), others: false };
+        while camera.shot.is_some() { camera.tick(&mut audio) }
+        assert!(!camera.want && camera.failed == 0);
+        // between the tries
+        camera.press();
+        assert!(!camera.want);
+        // a try that lasts has the camera: presses are kept again
+        camera.shot = Some(shot(&["sleep", "5"], None, 2000));
+        camera.tick(&mut audio);
+        camera.press();
+        assert!(camera.want);
+        let mut left = camera.shot.take().unwrap().child;
+        let _ = (left.kill(), left.wait());
+    }
+
+    #[test]
+    fn only_a_lamp_the_camera_left_is_put_out() {
+        let dir = std::env::temp_dir().join(format!("pb-lamp-{}", std::process::id()));
+        let at = |n: &str| dir.join(n).to_str().unwrap().to_owned();
+        for led in ["white:flash", "green:status"] {
+            std::fs::create_dir_all(dir.join("leds").join(led)).unwrap();
+            std::fs::write(dir.join("leds").join(led).join("brightness"), "255").unwrap();
+        }
+        let lit = |led: &str| std::fs::read_to_string(dir.join("leds").join(led).join("brightness")).unwrap() == "255";
+        let (mark, leds, lock) = (at("lamp-lit"), at("leds"), at("lock"));
+        unlight(&mark, &leds, &lock); // no mark: lit by hand
+        assert!(lit("white:flash"));
+        std::fs::write(&mark, "").unwrap();
+        let camera = lock_at(&lock).unwrap();
+        unlight(&mark, &leds, &lock); // a camera at work
+        assert!(lit("white:flash"));
+        drop(camera);
+        unlight(&mark, &leds, &lock);
+        assert!(!lit("white:flash") && lit("green:status") && !std::path::Path::new(&mark).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
