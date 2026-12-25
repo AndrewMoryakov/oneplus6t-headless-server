@@ -1467,8 +1467,89 @@ function timeline(rows, { from, to, max, gap, format, color, name }) {
     h('div', node, h('div.axis-x', h('span', when(from)), h('span', when((from + to) / 2)), h('span', T('сейчас', 'now')))));
 }
 
+// who is who among the names the recorder (phone-power) gives
+const PROGRAMS = {
+  'phone-buttons': ['Кнопки и камера', 'Keys and camera'], 'phone-panel-photo': ['Снимок из панели', 'Photo from the panel'],
+  panel: ['Панель (этот сайт)', 'This panel'], 'phone-power': ['Этот учёт', 'This record'], 'phone-guard': ['Сторож', 'Guard'],
+  NetworkManager: ['Сеть', 'Network'], wpa_supplicant: ['Связь Wi-Fi', 'Wi-Fi link'], ModemManager: ['Модем', 'Modem'],
+  'systemd-journald': ['Журнал системы', 'System journal'], upower: ['Учёт батареи', 'Battery service'], systemd: ['Система', 'System'],
+  shell: ['Оболочка телефона', 'Phone shell'], ssh: ['Вход по SSH', 'SSH session'], 'sleep-inhibitor': ['Запрет засыпания', 'Sleep blocker'],
+  'systemd-oomd': ['Защита памяти', 'Memory guard'], 'systemd-udevd': ['Учёт устройств', 'Device manager'], sshd: ['Служба SSH', 'SSH service'], pipewire: ['Звук', 'Sound'], pulseaudio: ['Звук', 'Sound'],
+};
+const program = name => { const p = PROGRAMS[name.replace(/^phone-panel-photo-.*/, 'phone-panel-photo')]; return p ? T(...p) : name; };
+const cpuTime = s => (s < 120 ? Math.round(s) + T(' с', 's') : duration(s));
+
+// The draw over time and, under it on the same time axis, what was going on. Only the line has a scale: a row says when
+function lanes(power, to) {
+  const { from, width, buckets, top } = power;
+  const x = t => Math.max(0, Math.min(1000, (t - from) / (to - from) * 1000));
+  const draws = buckets.filter(b => b.ma !== null);
+  const max = Math.max(50, ...draws.map(b => b.ma)) * 1.1;
+  const line = svg('svg', { class: 'timeline draw', viewBox: '0 0 1000 120', preserveAspectRatio: 'none', role: 'img', 'aria-label': T('Расход из батареи, мА', 'Draw from the battery, mA') });
+  [0, .5, 1].forEach(k => line.append(svg('line', { class: 'grid', x1: 0, x2: 1000, y1: 116 - 112 * k, y2: 116 - 112 * k })));
+  // a flat step for each bucket, joined only with the neighbour
+  let d = '', last = null;
+  draws.forEach(b => {
+    const y = (116 - b.ma / max * 112).toFixed(1);
+    d += (last !== null && b.t - last <= width * 1.5 ? 'L' : 'M') + x(b.t).toFixed(1) + ',' + y + 'L' + x(b.t + width).toFixed(1) + ',' + y;
+    last = b.t;
+  });
+  if (d) line.append(svg('path', { d, style: 'stroke:var(--s2)' }));
+  const strip = (value, color) => {
+    const node = svg('svg', { class: 'strip', viewBox: '0 0 1000 10', preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+    buckets.forEach(b => {
+      const v = Math.min(1, value(b));
+      if (v > 0.005) node.append(svg('rect', { x: x(b.t), width: x(b.t + width) - x(b.t), y: 0, height: 10, style: `fill:var(${color});opacity:${(.25 + .75 * v).toFixed(2)}` }));
+    });
+    return node;
+  };
+  const most = f => Math.max(1e-9, ...buckets.map(f));
+  const maxKb = most(b => b.kb), maxCpu = most(b => Math.max(0, ...top.map(n => b.u[n] || 0)));
+  const hardware = [
+    [T('Сон', 'Asleep'), b => b.z / b.s],
+    [T('Зарядка', 'Charger'), b => 1 - b.battery / b.s],
+    [T('Камера', 'Camera'), b => (b.cam >= 1 ? Math.max(.3, b.cam / b.s * 3) : 0)],
+    [T('Фонарь', 'Lamp'), b => (b.lamp ? 1 : 0)],
+    [T('Передача по Wi-Fi', 'Wi-Fi traffic'), b => b.kb / maxKb],
+    [T('USB включён', 'USB on'), b => (b.usb ? .5 : 0)],
+    [T('Производительный режим', 'Performance mode'), b => b.perf / b.s],
+  ].filter(([, f]) => buckets.some(b => f(b) > 0.005));
+  const rows = [
+    ...hardware.map(([name, f]) => [name, strip(f, '--s1')]),
+    // any activity leaves a mark, however small beside the busiest one
+    ...top.map(n => [program(n), strip(b => (b.u[n] ? Math.max(.01, b.u[n] / maxCpu) : 0), '--s3')]),
+  ];
+  const cross = h('div.crosshair');
+  cross.hidden = true;
+  const node = h('div.lanes',
+    h('div.axis-y', h('span', Math.round(max) + T(' мА', ' mA')), h('span', Math.round(max / 2)), h('span', '0')), line,
+    rows.map(([name, s]) => [h('span.lane-name', name), s]),
+    h('span'), h('div.axis-x', h('span', when(from)), h('span', when((from + to) / 2)), h('span', T('сейчас', 'now'))),
+    cross);
+  node.addEventListener('pointermove', e => {
+    const plot = line.getBoundingClientRect(), box = node.getBoundingClientRect();
+    const t = from + (e.clientX - plot.left) / plot.width * (to - from);
+    const b = e.clientX >= plot.left && buckets.find(b => t >= b.t && t < b.t + width);
+    cross.hidden = !b;
+    if (!b) return tip.hide();
+    cross.style.left = (e.clientX - box.left) + 'px';
+    tip.show([
+      `${when(b.t)} – ${when(b.t + width)}`,
+      b.ma !== null ? `${T('Расход', 'Draw')}: ${b.ma} ${T('мА', 'mA')}` : b.battery < b.s / 2 ? T('На зарядке', 'On the charger') : T('Расход не измерен', 'Draw not measured'),
+      b.z >= 1 && `${T('Спал', 'Asleep')}: ${cpuTime(b.z)}`,
+      b.cam >= 1 && `${T('Камера', 'Camera')}: ${cpuTime(b.cam)}`,
+      b.lamp && T('Горел фонарь', 'The lamp was on'),
+      b.kb >= 1 && `Wi-Fi: ${bytes(b.kb * 1024)}`,
+      ...Object.entries(b.u).sort((a, c) => c[1] - a[1]).map(([n, s]) => `${program(n)}: ${cpuTime(s)} ${T('процессора', 'of processor')}`),
+    ].filter(Boolean).join('\n'), e.clientX, e.clientY);
+  });
+  node.addEventListener('pointerleave', () => { cross.hidden = true; tip.hide(); });
+  return node;
+}
+
 PAGES.battery = root => {
   const now = h('div', loading()), charts = h('div', loading()), policy = h('div');
+  const since = h('div', loading()), used = h('div', loading()), where = h('div'), who = h('div');
   let hours = 24, latest = null, history = null, alive = true, asked = 0;
   const range = h('div.row');
   const watts = b => Math.abs(b.current * b.voltage);
@@ -1487,6 +1568,8 @@ PAGES.battery = root => {
       h('h2', { style: 'margin-top:20px' }, T('Расход и зарядка, Вт', 'Power in and out, W')),
       rate.length > 1 ? timeline(rate, { from, to, max: top, gap: Math.max(900, history.hours * 3600 / 240 * 3), format: v => v.toFixed(2) + T(' Вт', ' W'), color: '--s2', name: T('Мощность', 'Power') }) : h('p.muted', T('Пока мало записей', 'Too few records yet')),
       h('p.muted', { style: 'margin-top:10px' }, T('Записи ведёт сам телефон (служба upower), панель их только читает.', 'The phone keeps these records itself (upower); the panel only reads them.')));
+    drawPower();
+    drawStretch();
     const p = history.policy;
     fill(policy, facts([
       p.PercentageLow && [T('«Мало заряда»', '“Low”'), parseFloat(p.PercentageLow) + ' %'],
@@ -1496,13 +1579,55 @@ PAGES.battery = root => {
       h('p.muted', { style: 'margin-top:10px' }, T('Включить выключенный телефон можно только кнопкой на нём. Это настройка службы; на практике выключение не проверялось.', 'A phone that is off can only be started with its button. This is the service’s setting; the shutdown itself has not been tried.')),
       h('p.muted', T('Предела заряда, например 80 %, здесь нет: драйвер зарядки на этом телефоне такой настройки не отдаёт.', 'There is no charge limit, at 80 % for example: the charger driver on this phone offers no such setting.')));
   };
+  const drawPower = () => {
+    const power = history.power;
+    if (!power) {
+      fill(used, h('p.muted', T('Подробного учёта на телефоне нет: его ведёт программа phone-power из этого репозитория.', 'The phone keeps no detailed record: the program phone-power of this repository does that.')));
+      fill(where); fill(who);
+      return;
+    }
+    if (!power.buckets.length) {
+      fill(used, h('p.muted', T('Записи только начались: первая появится через пару минут.', 'The record has only just begun: the first line comes in a couple of minutes.')));
+      fill(where); fill(who);
+      return;
+    }
+    fill(used, lanes(power, history.now),
+      h('p.muted', { style: 'margin-top:10px' }, T(`Измеряется только батарея целиком. Дорожки показывают, что было в то же время, а не сколько каждая потратила. Подробности записываются с ${when(power.first)}.`,
+        `Only the battery as a whole is measured. The rows show what went on at the same time, not what each of them took. The detailed record begins ${when(power.first)}.`)));
+    const KINDS = { asleep: T('Во сне', 'Asleep'), camera: T('С камерой', 'With the camera'), performance: T('В производительном режиме', 'In performance mode'), busy: T('Был занят', 'Busy'), quiet: T('Без дела', 'Idle') };
+    const split = power.split.filter(r => r[1] >= 30);
+    fill(where, panel(T('Куда ушёл заряд', 'Where the charge went'),
+      split.length ? table([T('Что делал телефон', 'What the phone did'), T('Сколько', 'For'), T('мА·ч', 'mAh'), T('В среднем, мА', 'Average, mA')],
+        split.map(([k, s, mah]) => h('tr', h('td', KINDS[k]), h('td', duration(s)), h('td', mah.toFixed(0)), h('td', s >= 300 ? Math.round(mah * 3600 / s) : '–'))))
+        : h('p.muted', T('За это время на батарее записей нет', 'No record on the battery in this time')),
+      h('p.muted', { style: 'margin-top:10px' }, T('Только время без зарядного. Счётчик заряда считает целыми мА·ч, поэтому короткие отрезки грубы.', 'Time off the charger only. The gauge counts whole mAh, so short stretches are rough.'))));
+    const total = power.programs.reduce((a, r) => a + r[1], 0) + power.rest_cpu;
+    const share = s => (total ? Math.round(s / total * 100) + ' %' : '–');
+    fill(who, panel(T('Программы по времени процессора', 'Programs by processor time'),
+      table([T('Программа', 'Program'), T('Время процессора', 'Processor time'), T('Доля', 'Share')],
+        [...power.programs.map(([n, s]) => [program(n), s]), [T('Ядро, короткие запуски и остальное', 'Kernel, short runs and the rest'), power.rest_cpu]].filter(r => r[1] >= 1)
+          .map(([n, s]) => h('tr', h('td', n), h('td', cpuTime(s)), h('td', share(s))))),
+      h('p.muted', { style: 'margin-top:10px' }, T('Это не миллиамперы: процессор лишь часть расхода.', 'These are not milliamps: the processor is only a part of the draw.'))));
+  };
+  // how long the phone has been without the charger, from upower's whole record
+  const drawStretch = () => {
+    const st = history.stretch, b = latest && latest.battery, power = history.power;
+    if (!st) return fill(since, h('p.muted', T('Отрезков без зарядного в записях нет', 'The records hold no time off the charger')));
+    const end = st.end || history.now, to = st.end ? st.to : b ? b.capacity : null, long = end - st.start;
+    const s = power && power.session;
+    fill(since, facts([
+      [st.end ? T('Последний раз без зарядного', 'Last time off the charger') : T('Без зарядного уже', 'Off the charger for'), (st.whole ? '' : T('не меньше ', 'at least ')) + duration(long)],
+      [T('Когда', 'When'), when(st.start) + ' – ' + (st.end ? when(st.end) : T('сейчас', 'now'))],
+      to !== null && [T('Заряд', 'Charge'), `${Math.round(st.from)} % → ${Math.round(to)} %`],
+      to !== null && long >= 1800 && st.from - to >= 2 && [T('В среднем за час', 'Per hour'), ((st.from - to) / long * 3600).toFixed(1) + ' %'],
+      s && s.recorded >= 60 && [T('Из этого спал', 'Of that, asleep'), duration(s.asleep) + (s.recorded < long * .9 ? T(` (подробности есть за ${duration(s.recorded)})`, ` (details cover ${duration(s.recorded)})`) : '')],
+    ]));
+  };
   // how long it lasts, judged by the charge lost since the cable was pulled
   const estimate = b => {
-    if (!history) return null;
-    let first = null;
-    for (const r of history.charge) first = r[2] === 'discharging' ? first || r : null;
-    if (!first) return null;
-    const spent = first[1] - b.capacity, seconds = history.now - first[0];
+    const st = history && history.stretch;
+    if (!st || st.end) return null;
+    const spent = st.from - b.capacity, seconds = history.now - st.start;
     if (spent < 2 || seconds < 1800) return T('посчитаю, когда уйдёт хотя бы 2 % и пройдёт полчаса', 'known after 2 % and half an hour');
     const hours_ = Math.round(Math.max(0, b.capacity - (parseFloat(history.policy.PercentageAction) || 3)) / spent * seconds / 3600);
     const span = hours_ >= 24 ? T(`${Math.floor(hours_ / 24)} д ${hours_ % 24} ч`, `${Math.floor(hours_ / 24)}d ${hours_ % 24}h`) : T(`${hours_} ч`, `${hours_}h`);
@@ -1530,12 +1655,16 @@ PAGES.battery = root => {
   fill(root, head(T('Батарея', 'Battery'), T('Сколько заряда, как быстро он уходит и что будет, когда кончится.', 'How much charge there is, how fast it goes and what happens when it runs out.')),
     h('div.stack',
       h('div.columns', panel(T('Сейчас', 'Now'), now), panel(T('Когда заряд кончается', 'When it runs low'), policy)),
-      panel(null, h('div.toolbar', range), charts)));
+      panel(T('Без зарядного', 'Off the charger'), since),
+      panel(null, h('div.toolbar', range), charts),
+      panel(T('Расход и что было включено', 'The draw and what was on'), used),
+      h('div.columns', where, who)));
   draw(); load();
   return {
     update(m) {
       latest = m;
       show();
+      if (history) drawStretch();
       if (Date.now() - asked > 60000) load();
     },
     leave() { alive = false; },

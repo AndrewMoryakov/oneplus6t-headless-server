@@ -487,13 +487,53 @@ fn power_policy() -> Value {
     Value::Object(policy)
 }
 
+/// The latest time on the battery: since the cable was pulled, or, on the cable now, the stretch before it. The rows are
+/// upower's (time, per cent, state), the oldest first. Only the charger ends a stretch: upower also writes "unknown" rows,
+/// after a start or a wake. "whole" is false when the records begin in the middle of it
+fn on_battery(rows: &[(f64, f64, String)]) -> Value {
+    let charger = |r: &(f64, f64, String)| matches!(r.2.as_str(), "charging" | "fully-charged" | "pending-charge");
+    let Some(last) = rows.iter().rposition(|r| r.2 == "discharging") else { return Value::Null };
+    let (mut first, mut whole) = (last, false);
+    for i in (0..last).rev() {
+        let r = &rows[i];
+        if charger(r) {
+            whole = true;
+            break;
+        }
+        if r.2 == "discharging" {
+            // fuller later than before with no charger on record: it was charged while switched off
+            if rows[first].1 > r.1 + 5.0 {
+                whole = true;
+                break;
+            }
+            first = i;
+        }
+    }
+    let ended = rows[last + 1..].iter().find(|r| charger(r));
+    json!({"start": rows[first].0, "from": rows[first].1, "whole": whole, "end": ended.map(|r| r.0), "to": ended.map(|_| rows[last].1)})
+}
+
+/// What phone-power (see power/ in this repository) has noted about where the charge went. Null without it
+fn power_report(hours: f64, since: Option<f64>) -> Value {
+    const PROGRAM: &str = "/usr/local/bin/phone-power";
+    if !std::path::Path::new(PROGRAM).is_file() {
+        return Value::Null;
+    }
+    let (hours, since) = (format!("{hours}"), since.map_or(String::new(), |t| format!("{t}")));
+    run(&[PROGRAM, "report", &hours, &since], 20).ok().and_then(|o| serde_json::from_str(o.out.trim()).ok()).unwrap_or(Value::Null)
+}
+
 pub fn battery_history(params: &Value) -> R {
     let hours: f64 = s(params, "hours").parse().unwrap_or(24.0f64).clamp(1.0, 168.0);
     let since = now() - hours * 3600.0;
     let out = |rows: Vec<(f64, f64, String)>| thin(rows, 240).into_iter().map(|r| json!([r.0, r.1, r.2])).collect::<Vec<_>>();
-    let charge = upower_history("history-charge-", since);
+    // the whole record, whatever range is shown: the cable may have been pulled before it
+    let all = upower_history("history-charge-", 0.0);
+    let stretch = on_battery(&all);
+    let power = power_report(hours, stretch["start"].as_f64());
+    let charge = all.into_iter().filter(|r| r.0 >= since).collect();
     let rate = upower_history("history-rate-", since);
-    Ok(json!({"hours": hours, "now": now(), "charge": out(charge), "rate": out(rate), "policy": power_policy()}))
+    Ok(json!({"hours": hours, "now": now(), "charge": out(charge), "rate": out(rate), "policy": power_policy(), "stretch": stretch, "power": power}))
 }
 
 #[cfg(test)]
@@ -510,6 +550,24 @@ mod tests {
     #[test]
     fn without_systemctl_nothing_has_failed() {
         assert_eq!(failed_by("/no/such/systemctl"), Ok(json!([])));
+    }
+
+    #[test]
+    fn the_time_on_the_battery_is_found_in_the_whole_record() {
+        let rows = |states: &[&str]| states.iter().enumerate().map(|(i, s)| (i as f64 * 100.0, 90.0 - i as f64, s.to_string())).collect::<Vec<_>>();
+        let now = on_battery(&rows(&["discharging", "charging", "discharging", "discharging"]));
+        assert_eq!(now, json!({"start": 200.0, "from": 88.0, "whole": true, "end": null, "to": null}));
+        let before = on_battery(&rows(&["discharging", "discharging", "charging", "fully-charged"]));
+        assert_eq!(before, json!({"start": 0.0, "from": 90.0, "whole": false, "end": 200.0, "to": 89.0}));
+        assert_eq!(on_battery(&rows(&["charging"])), Value::Null);
+        // an "unknown" row, with its nought for a charge, neither ends the stretch nor begins it
+        let mut with_gap = rows(&["charging", "unknown", "discharging", "unknown", "discharging"]);
+        (with_gap[1].1, with_gap[3].1) = (0.0, 0.0);
+        assert_eq!(on_battery(&with_gap), json!({"start": 200.0, "from": 88.0, "whole": true, "end": null, "to": null}));
+        // charged while switched off: the charge went up with nothing on record
+        let mut topped = rows(&["discharging", "discharging", "discharging"]);
+        topped[2].1 = 99.0;
+        assert_eq!(on_battery(&topped)["start"], 200.0);
     }
 
     #[test]

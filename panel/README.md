@@ -10,8 +10,11 @@ screen.
   cores, temperature sensors, battery and charger, coprocessors,
   flash LEDs and backlight
 - **Battery**: charge and power over hours or days from the phone's own
-  records, time left when there is enough to judge by, the level at which the
-  phone powers itself off
+  records, how long it has been off the charger, time left when there is enough
+  to judge by, the level at which the phone powers itself off. With
+  [`phone-power`](../power/) on the phone also the draw over time beside what was
+  on (sleep, camera, lamp, Wi-Fi, parts, busiest programs) and where the charge
+  went
 - **Camera**: take a photo with a program you put on the phone yourself,
   `/opt/phone-camera/photo.sh`. It saves one JPEG into `photos/` beside it and ends
   with a line `photo FILE` or `error: REASON`. A file `ways` beside it (`ID LABEL`
