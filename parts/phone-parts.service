@@ -1,0 +1,12 @@
+[Unit]
+Description=Switch off the hardware that was chosen to be off
+After=systemd-rfkill.service
+# Wi-Fi coming and going gives many events
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/phone-parts apply
+
+[Install]
+WantedBy=multi-user.target

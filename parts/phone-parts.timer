@@ -1,0 +1,9 @@
+[Unit]
+Description=Look again whether USB may be off
+
+[Timer]
+OnBootSec=11min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

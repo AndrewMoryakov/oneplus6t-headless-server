@@ -1,0 +1,5 @@
+#!/bin/sh
+# NetworkManager runs this when a connection comes or goes: without Wi-Fi the way in over USB is needed
+case "$1 $2" in
+"wlan0 up" | "wlan0 down") systemctl --no-block start phone-parts.service ;;
+esac
