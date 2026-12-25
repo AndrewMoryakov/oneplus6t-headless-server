@@ -14,10 +14,15 @@ What you get on top of the stock `sxmo-de-sway` image:
 - no auto-suspend
 - the `hexagonrpcd` services masked, I have not checked what that does to the
   sensors, and `q6voiced`, so no voice calls
+- `81voltd`, `mmsd-tng` and `vvmd` masked: calls over LTE, picture messages and
+  visual voicemail, see [Before a SIM goes in](#before-a-sim-goes-in)
 - incoming connections from the mobile network dropped: its interface is not
   called `wwan*` here, so the stock rule would leave SSH open. ModemManager sees
   the modem; mobile data itself is not tried yet
 - Wi-Fi still works, the three services it needs are left on
+- `NAME.local` finds the phone on Wi-Fi when its address changes: the firewall
+  lets mDNS in there (`NAME` is the phone's host name)
+- the journal is held to 500 MB
 
 ## Web panel
 
@@ -26,11 +31,12 @@ another device over SSH.
 
 ## Keys and self-restart
 
-Three programs for the phone itself, installed by hand, `apply.sh` does not touch
+Four programs for the phone itself, installed by hand, `apply.sh` does not touch
 them:
 
 - [`buttons/`](buttons/): camera and volume on the phone's keys, with sounds
 - [`mode/`](mode/): three power modes: economical, balanced, performance
+- [`parts/`](parts/): USB, touch, Bluetooth and NFC switched off until they are wanted
 - [`guard/`](guard/): restarts the phone when its disk or its radio hangs
 
 ## Prepare the image
@@ -108,6 +114,50 @@ sudo nmcli connection modify "MY-SSID" wifi.cloned-mac-address 02:00:00:00:00:01
 Copy the repository to the phone and run `./apply.sh --check`. It changes
 nothing and prints what differs.
 
+On a phone set up earlier, the firewall and journal files can be put in place
+by hand, from the copy of the repository:
+
+```sh
+sudo install -m 644 rootfs/etc/nftables.d/03_mdns.nft /etc/nftables.d/
+sudo nft -c -f /etc/nftables.nft && sudo systemctl reload nftables
+sudo install -D -m 644 rootfs/etc/systemd/journald.conf.d/50-size.conf /etc/systemd/journald.conf.d/50-size.conf
+sudo systemctl restart systemd-journald   # the oldest entries above 500 MB go
+```
+
+## Before a SIM goes in
+
+Three services of the image are for a phone that somebody holds.
+
+- `81voltd`: when the modem asks, it connects the operator's `ims` network for
+  calls over LTE. That is mobile data, and nobody has to ask for it.
+- `mmsd-tng` (picture messages) and `vvmd` (visual voicemail) run in the user's
+  session. Two things start them, the user's systemd and sxmo through `superd`, and
+  both have to be told. Going by their sources neither connects mobile data itself:
+  `mmsd-tng` uses a connection that is already there, and deletes from the modem
+  the SMS that announced a picture message; `vvmd` is off until switched on.
+
+On a running phone, before the SIM is inserted (`81voltd` leaves a connection it
+made standing when stopped, so otherwise restart the phone afterwards):
+
+```sh
+sudo systemctl mask --now 81voltd
+sudo install -D -m 644 -t /etc/superd/services rootfs/etc/superd/services/*.service
+sudo systemctl --global mask mmsd-tng vvmd
+sudo killall mmsdtng vvmd   # the next start of the session takes the stand-ins
+pgrep -af '81voltd|mmsdtng|vvmd'   # prints nothing, also after a restart
+```
+
+To bring them back (`apply.sh` would stop them again):
+
+```sh
+sudo systemctl unmask 81voltd && sudo systemctl start 81voltd
+sudo rm /etc/superd/services/mmsd-tng.service /etc/superd/services/vvmd.service
+sudo systemctl --global unmask mmsd-tng vvmd && sudo reboot
+```
+
+Calls over LTE need `81voltd`. If text messages do not arrive with your
+operator, bring it back and try again.
+
 ## Things that cost me time
 
 - **No `wlan0` at all, and no error.** The Wi-Fi firmware runs inside the modem
@@ -135,7 +185,10 @@ nothing and prints what differs.
 ## What is tested
 
 - The files in `rootfs/` are the ones running on my phone, apart from comment
-  lines, and `apply.sh --check` passes there.
+  lines, and `apply.sh --check` passed there. `03_mdns.nft`, `50-size.conf`
+  and the masking of `81voltd`, `mmsd-tng` and `vvmd` were put there later by
+  hand, and none of the three services runs. The commands above were not run as
+  written, and none of this has met a SIM card.
 - On a copy of the official `20261211-0806` image `apply.sh --check` reported the
   missing pieces, `apply.sh --root` added them, a second check passed and a second
   run changed nothing.

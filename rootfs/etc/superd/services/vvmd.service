@@ -1,0 +1,7 @@
+# Stands in for the one of the image: sxmo starts it through superd, where a systemd mask does not reach
+[Unit]
+Description=Not wanted on a server
+
+[Service]
+Type=oneshot
+ExecStart=/bin/true

@@ -1,0 +1,8 @@
+#!/usr/sbin/nft -f
+# NAME.local must still find the phone when its address changes: let the questions of mDNS (avahi) in, on Wi-Fi only.
+# The number puts it after 02_mobile.nft, behind the drops for mobile data.
+table inet filter {
+	chain input {
+		iifname "wlan*" udp dport 5353 accept comment "mDNS, NAME.local"
+	}
+}

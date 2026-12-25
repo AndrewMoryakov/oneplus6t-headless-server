@@ -30,17 +30,26 @@ die() { echo "apply.sh: $*" >&2; exit 1; }
 grep -qx 'device-oneplus-fajita' "$root/etc/apk/world" 2>/dev/null ||
     die "${root:-/} is not a postmarketOS OnePlus 6T system"
 
+# superd: picture messages and visual voicemail, nobody reads them on a server
 files="usr/local/bin/usb-ncm-setup.sh usr/local/bin/boot-beep.sh
 etc/systemd/system/usb-ncm.service etc/systemd/system/boot-beep.service
-etc/nftables.d/02_mobile.nft
-etc/tmpfiles.d/50-ufs-no-clock-scaling.conf"
+etc/nftables.d/02_mobile.nft etc/nftables.d/03_mdns.nft
+etc/tmpfiles.d/50-ufs-no-clock-scaling.conf
+etc/systemd/journald.conf.d/50-size.conf
+etc/superd/services/mmsd-tng.service
+etc/superd/services/vvmd.service"
 own_units="usb-ncm boot-beep"
 # rmtfs, tqftpserv and pd-mapper are what Wi-Fi needs, keep them on.
 system_units="sshd rmtfs tqftpserv pd-mapper"
+# 81voltd connects mobile data for calls over LTE as soon as the modem asks for it
 masked_units="hexagonrpcd-adsp-rootpd hexagonrpcd-adsp-sensorspd hexagonrpcd-sdsp
-q6voiced"
+q6voiced 81voltd"
+# the same two as in etc/superd: the user's systemd starts them as well, each mask alone leaves the other way open
+masked_user_units="mmsd-tng vvmd"
 
 units=$root/etc/systemd/system
+# for every user's session
+user_units=$root/etc/systemd/user
 wants=$units/multi-user.target.wants
 home=$root/home/$user
 nosuspend=$home/.cache/sxmo/sxmo.nosuspend
@@ -64,6 +73,9 @@ if [ "$check" = 1 ]; then
     for u in $masked_units; do
         report "$(is test "$(readlink "$units/$u.service" || true)" = /dev/null)" "masked $u"
     done
+    for u in $masked_user_units; do
+        report "$(is test "$(readlink "$user_units/$u.service" || true)" = /dev/null)" "masked $u (user)"
+    done
     report "$(is test -s "$home/.ssh/authorized_keys")" "ssh key for $user"
     report "$(is test -e "$nosuspend")" "auto-suspend off"
     exit "$diffs"
@@ -84,11 +96,11 @@ fi
 for u in $system_units; do
     [ -f "$root/usr/lib/systemd/system/$u.service" ] || die "unit $u is missing"
 done
-for u in $masked_units; do
-    if [ -f "$units/$u.service" ] && [ ! -L "$units/$u.service" ]; then
-        die "$units/$u.service is a local unit file, not masking over it"
-    fi
-done
+not_local() {
+    if [ -f "$1" ] && [ ! -L "$1" ]; then die "$1 is a local unit file, not masking over it"; fi
+}
+for u in $masked_units; do not_local "$units/$u.service"; done
+for u in $masked_user_units; do not_local "$user_units/$u.service"; done
 
 for f in $files; do
     case $f in *.sh) mode=755 ;; *) mode=644 ;; esac
@@ -106,6 +118,10 @@ for u in $system_units; do
 done
 for u in $masked_units; do
     ln -sfn /dev/null "$units/$u.service"
+done
+mkdir -p "$user_units"
+for u in $masked_user_units; do
+    ln -sfn /dev/null "$user_units/$u.service"
 done
 
 own_dir() {
