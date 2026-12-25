@@ -1,0 +1,14 @@
+[Unit]
+Description=Notes once a minute what the battery goes on (phone-power)
+Wants=sys-kernel-debug.mount
+After=sys-kernel-debug.mount
+
+[Service]
+ExecStart=/usr/local/bin/phone-power record
+StateDirectory=phone-power
+Restart=on-failure
+RestartSec=60
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

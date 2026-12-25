@@ -31,13 +31,14 @@ another device over SSH.
 
 ## Keys and self-restart
 
-Four programs for the phone itself, installed by hand, `apply.sh` does not touch
+Five programs for the phone itself, installed by hand, `apply.sh` does not touch
 them:
 
 - [`buttons/`](buttons/): camera and volume on the phone's keys, with sounds
 - [`mode/`](mode/): three power modes: economical, balanced, performance
 - [`parts/`](parts/): USB, touch, Bluetooth and NFC switched off until they are wanted
 - [`guard/`](guard/): restarts the phone when its disk or its radio hangs
+- [`power/`](power/): notes what the phone was doing while the battery went down
 
 ## Prepare the image
 

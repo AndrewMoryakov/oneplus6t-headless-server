@@ -1,0 +1,11 @@
+[package]
+name = "phone-power"
+version = "0.1.0"
+edition = "2021"
+description = "Notes once a minute what a phone was doing, beside what its battery gauge says"
+
+[dependencies]
+
+[profile.release]
+strip = true
+lto = true
