@@ -1,0 +1,17 @@
+[Unit]
+Description=Keep the battery between two levels on the charger
+# restarted for ever: every start opens the input again
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/phone-charge run
+# after every end of the service (a stop, a crash, a kill, a failed start) open the charger's input again. By the shell, so
+# that a missing or broken program does not matter
+ExecStopPost=-/bin/sh -c 'echo 1 > /sys/class/power_supply/pmi8998-charger/status; echo change > /sys/class/power_supply/pmi8998-charger/uevent; rm -f /run/phone-charge/state'
+Restart=always
+RestartSec=10
+# a program that hangs is as bad as a dead one
+WatchdogSec=5min
+
+[Install]
+WantedBy=multi-user.target
