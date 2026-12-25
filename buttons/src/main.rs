@@ -26,6 +26,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const PHOTO: &str = "/opt/phone-camera/photo.sh";
@@ -132,30 +133,40 @@ fn mode(place: usize) {
     buzz(if !done { &[300] } else if held { &[40, 40, 40, 300] } else { pulses });
 }
 
-/// The vibration motor: pulses of a length in milliseconds
+/// Between the pulses of a signal
+const CLOSE: Duration = Duration::from_millis(130);
+/// Between the pulses that tell the charge: they are counted by feel
+const APART: Duration = Duration::from_millis(400);
+/// The charge is being buzzed: a second report would fall into the gaps of the first and spoil the count
+static TELLING: AtomicBool = AtomicBool::new(false);
+
+/// A signal, without waiting for it to end
 fn buzz(pulses: &[u16]) {
     let pulses = pulses.to_vec();
-    std::thread::spawn(move || {
-        let Some(mut f) = device("spmi_haptics", true) else { return println!("no vibration motor") };
-        for (i, ms) in pulses.iter().enumerate() {
-            if i > 0 { std::thread::sleep(Duration::from_millis(130)) }
-            let mut e = [0u8; 48]; // struct ff_effect
-            e[0..2].copy_from_slice(&0x50u16.to_ne_bytes()); // FF_RUMBLE
-            e[2..4].copy_from_slice(&(-1i16).to_ne_bytes()); // a new effect
-            e[10..12].copy_from_slice(&ms.to_ne_bytes()); // how long
-            e[16..18].copy_from_slice(&0x9000u16.to_ne_bytes()); // strong, weak
-            e[18..20].copy_from_slice(&0x9000u16.to_ne_bytes());
-            if unsafe { ioctl(f.as_raw_fd(), 0x4030_4580, e.as_mut_ptr()) } < 0 { return println!("vibration: {}", std::io::Error::last_os_error()) }
-            let id = u16::from_ne_bytes([e[2], e[3]]);
-            let mut play = [0u8; 24]; // struct input_event
-            play[16..18].copy_from_slice(&0x15u16.to_ne_bytes());
-            play[18..20].copy_from_slice(&id.to_ne_bytes());
-            play[20..24].copy_from_slice(&1i32.to_ne_bytes());
-            let _ = f.write_all(&play);
-            std::thread::sleep(Duration::from_millis(*ms as u64 + 20));
-            unsafe { ioctl(f.as_raw_fd(), 0x4004_4581, id as i32) };
-        }
-    });
+    std::thread::spawn(move || pulse(&pulses, CLOSE));
+}
+
+/// The vibration motor: pulses of a length in milliseconds, this far from each other
+fn pulse(pulses: &[u16], gap: Duration) {
+    let Some(mut f) = device("spmi_haptics", true) else { return println!("no vibration motor") };
+    for (i, ms) in pulses.iter().enumerate() {
+        if i > 0 { std::thread::sleep(gap) }
+        let mut e = [0u8; 48]; // struct ff_effect
+        e[0..2].copy_from_slice(&0x50u16.to_ne_bytes()); // FF_RUMBLE
+        e[2..4].copy_from_slice(&(-1i16).to_ne_bytes()); // a new effect
+        e[10..12].copy_from_slice(&ms.to_ne_bytes()); // how long
+        e[16..18].copy_from_slice(&0x9000u16.to_ne_bytes()); // strong, weak
+        e[18..20].copy_from_slice(&0x9000u16.to_ne_bytes());
+        if unsafe { ioctl(f.as_raw_fd(), 0x4030_4580, e.as_mut_ptr()) } < 0 { return println!("vibration: {}", std::io::Error::last_os_error()) }
+        let id = u16::from_ne_bytes([e[2], e[3]]);
+        let mut play = [0u8; 24]; // struct input_event
+        play[16..18].copy_from_slice(&0x15u16.to_ne_bytes());
+        play[18..20].copy_from_slice(&id.to_ne_bytes());
+        play[20..24].copy_from_slice(&1i32.to_ne_bytes());
+        let _ = f.write_all(&play);
+        std::thread::sleep(Duration::from_millis(*ms as u64 + 20));
+        unsafe { ioctl(f.as_raw_fd(), 0x4004_4581, id as i32) };
+    }
 }
 
 /// A program of the phone's user: the sound server belongs to that account
@@ -471,7 +482,10 @@ fn pulses(charge: usize, online: bool) -> Vec<u16> {
 fn report(audio: &mut Audio) {
     let (charge, online) = (charge(), online());
     println!("battery {charge}%, network {}", if online { "there" } else { "missing" });
-    buzz(&pulses(charge, online));
+    let told = pulses(charge, online);
+    if !TELLING.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(move || { pulse(&told, APART); TELLING.store(false, Ordering::SeqCst) });
+    }
     audio.play(&format!("level{:02}", (charge * sound::LEVELS / 100).clamp(1, sound::LEVELS)));
 }
 

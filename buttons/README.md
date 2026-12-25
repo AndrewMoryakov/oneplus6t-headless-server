@@ -11,8 +11,8 @@ without dependencies, it runs on the phone as root.
 - **Volume keys** otherwise set the speaker: 12 levels, each with its own note,
   and a short buzz for silence.
 - **Power once** says how the phone is doing and changes nothing: one to four short
-  buzzes for the charge in quarters, a long one after them when there is no
-  network, and the note of the charge level. It comes half a second after the
+  buzzes 0.4 s apart for the charge in quarters, a long one after them when
+  there is no network, and the note of the charge level. It comes half a second after the
   press, when no second press can follow.
 - **Power held** for four seconds, until the motor answers, and then let go puts
   the phone to sleep, if `phone-buttons sleep on`. **Off by default**: a sleeping
@@ -26,7 +26,8 @@ without dependencies, it runs on the phone as root.
   to the next restart, the phone stays awake as well: the driver has no code for
   sleep. For a trial, the words `on camera` in `/etc/phone-buttons/sleep` let it
   sleep all the same.
-  **A real sleep has not been tried yet**, only the key with the last step left out.
+  A real sleep was tried on the phone, woken by the alarm and by holding power. With
+  the camera driver loaded it was tried too, by the alarm and by the key.
 - **The slider on the side** chooses the power mode, if `phone-mode` (see
   `mode/`) is installed: top economical, middle balanced, bottom performance, and
   one, two or three short buzzes. A long one after them: performance waits for a
