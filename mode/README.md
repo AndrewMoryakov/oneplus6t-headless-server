@@ -22,7 +22,9 @@ too: the panel offers that, the slider does not.
 Measured on one phone, on the battery. At rest *economical* draws the same as
 *balanced*, about 63 mA. With all eight cores busy it stayed at 0.34 A. *Performance*
 at rest draws about 195 mA. `measure.sh` makes a longer comparison and has not
-been run yet. A real charger has not been tried, only a simulated event.
+been run yet. `measure.sh short CMD [ARGS]` compares economical and balanced for
+a command of your own, in about ten minutes and four runs of it; without the
+charger the command has to keep to the small cores (`taskset 0f`). A real charger has not been tried, only a simulated event.
 
 ```sh
 phone-mode                  # the chosen mode and the one at work
