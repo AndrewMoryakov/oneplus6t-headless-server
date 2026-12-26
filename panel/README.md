@@ -21,7 +21,9 @@ screen.
   per line) adds a button for each other way it can shoot. A program that can light up the
   dark keeps a file `lamp` there with `off`, `focus` (the lamp shines while the
   lens looks) or `picture` (to the end of the picture); the page then offers the
-  choice. No camera program is included here.
+  choice. The same with a file `mode` (`plain`, `sabre` or `mixed`, the last for
+  frames of different exposure): the program follows it when it is started without
+  a way, as the phone's keys start it. No camera program is included here.
   The photos are a grid by day, newest first, and a click opens one over the whole
   window: the others by arrows or swipe, actual size, download, delete. Pictures
   taken with the phone's keys turn up by themselves. The grid loads small pictures

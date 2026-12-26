@@ -3,6 +3,8 @@
 //! ways too, a file "ways" beside it lists them, a line each: "ID LABEL". The ID becomes the program's second argument.
 //! If it can light up the dark, a file "lamp" beside it says when: "off", "focus" (while the lens looks) or "picture"
 //! (to the end of the picture). The page changes the word; without the file it offers no such choice.
+//! The same with a file "mode": how a picture is taken when no way is asked for, the phone's own keys included:
+//! "plain", "sabre", or "mixed" (frames of different exposure in one picture).
 //! The page shows the photos as a grid of small pictures, see thumbs.rs.
 use crate::manage::own_unit;
 use crate::thumbs;
@@ -20,6 +22,8 @@ const PHOTOS: &str = "/opt/phone-camera/photos";
 const WAYS: &str = "/opt/phone-camera/ways";
 const LAMP: &str = "/opt/phone-camera/lamp";
 const LAMPS: [&str; 3] = ["off", "focus", "picture"];
+const MODE: &str = "/opt/phone-camera/mode";
+const MODES: [&str; 3] = ["plain", "sabre", "mixed"];
 /// a picture travels in one answer, so a stray huge file must not
 pub const LARGEST: u64 = 24 << 20;
 /// width and height already read from the headers, by the name the small picture is kept under
@@ -39,23 +43,28 @@ fn ways() -> Vec<(String, String)> {
         .collect()
 }
 
-/// What the lamp does in the dark; None: this camera program has no such setting
-fn lamp(file: &Path) -> Option<&'static str> {
+/// The word a setting file holds; an unknown one reads as the first. None: this camera program has no such setting
+fn setting(file: &Path, words: &[&'static str]) -> Option<&'static str> {
     let text = std::fs::read_to_string(file).ok()?;
-    Some(LAMPS.into_iter().find(|l| *l == text.trim()).unwrap_or("off"))
+    Some(words.iter().copied().find(|w| *w == text.trim()).unwrap_or(words[0]))
 }
 
 pub fn camera_lamp(params: &Value) -> R {
     need_root()?;
-    set_lamp(Path::new(LAMP), &s(params, "lamp"))
+    choose(Path::new(LAMP), &LAMPS, &s(params, "lamp"), "the lamp")
 }
 
-fn set_lamp(file: &Path, word: &str) -> R {
-    if !LAMPS.contains(&word) {
-        return Err("no such setting of the lamp".into());
+pub fn camera_mode(params: &Value) -> R {
+    need_root()?;
+    choose(Path::new(MODE), &MODES, &s(params, "mode"), "modes")
+}
+
+fn choose(file: &Path, words: &[&'static str], word: &str, what: &str) -> R {
+    if !words.contains(&word) {
+        return Err(format!("no such setting of {what}"));
     }
-    if lamp(file).is_none() {
-        return Err("this camera program does not use the lamp".into());
+    if setting(file, words).is_none() {
+        return Err(format!("this camera program does not use {what}"));
     }
     let new = file.with_extension("new");
     std::fs::write(&new, format!("{word}\n")).and_then(|_| std::fs::rename(&new, file)).map_err(|e| e.to_string())?;
@@ -93,7 +102,7 @@ pub fn camera(_: &Value) -> R {
         }
         photo
     }).collect();
-    Ok(json!({"installed": Path::new(PROGRAM).is_file(), "photos": photos, "lamp": lamp(Path::new(LAMP)),
+    Ok(json!({"installed": Path::new(PROGRAM).is_file(), "photos": photos, "lamp": setting(Path::new(LAMP), &LAMPS), "mode": setting(Path::new(MODE), &MODES),
         "ways": ways().iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>()}))
 }
 
@@ -182,18 +191,20 @@ mod tests {
     }
 
     #[test]
-    fn the_lamp_is_set_only_where_there_is_one() {
-        let dir = std::env::temp_dir().join(format!("pp-lamp-{}", std::process::id()));
+    fn a_setting_is_changed_only_where_there_is_one() {
+        let dir = std::env::temp_dir().join(format!("pp-setting-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("lamp");
-        assert_eq!(lamp(&file), None);
-        assert!(set_lamp(&file, "focus").is_err() && !file.exists());
-        std::fs::write(&file, "nonsense\n").unwrap();
-        assert_eq!(lamp(&file), Some("off"));
-        assert!(set_lamp(&file, "focus").is_ok());
-        assert_eq!(lamp(&file), Some("focus"));
-        assert!(set_lamp(&file, "always").is_err());
-        assert_eq!(lamp(&file), Some("focus"));
+        for (name, words) in [("lamp", &LAMPS), ("mode", &MODES)] {
+            let file = dir.join(name);
+            assert_eq!(setting(&file, words), None);
+            assert!(choose(&file, words, words[1], name).is_err() && !file.exists());
+            std::fs::write(&file, "nonsense\n").unwrap();
+            assert_eq!(setting(&file, words), Some(words[0]));
+            assert!(choose(&file, words, words[2], name).is_ok());
+            assert_eq!(setting(&file, words), Some(words[2]));
+            assert!(choose(&file, words, "always", name).is_err());
+            assert_eq!(setting(&file, words), Some(words[2]));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

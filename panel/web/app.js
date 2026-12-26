@@ -2004,12 +2004,14 @@ function photoViewer({ photos, label, remove, closed }) {
 PAGES.camera = root => {
   const shoot = h('button.primary', { onclick: () => take() }, T('Снять', 'Take a photo'));
   const buttons = h('div.row', shoot);
-  const lampBox = h('div'), note = h('div'), wall = h('div.wall');
+  const modeBox = h('div'), lampBox = h('div'), note = h('div'), wall = h('div.wall');
   const seconds = h('span', { 'aria-hidden': 'true' });
   const coming = h('div.shot.coming', h('div', h('span', T('Снимаю…', 'Taking…')), ' ', seconds));
   const tiles = new Map(), days = new Map(), near = new Set();
-  let ways = '[]', lampShown = null, gone = false, asked = 0, pending = 0, busy = 0, clock = null;
-  const way = p => ((album.list.ways || []).find(w => p.name.endsWith('-' + w.id + '.jpg')) || { label: '' }).label;
+  let ways = '[]', modeShown = null, lampShown = null, gone = false, asked = 0, pending = 0, busy = 0, clock = null;
+  // a picture of mixed exposures comes from a mode, not from a button: it is not among the ways
+  const way = p => /-mixed\.jpg$/.test(p.name) ? T('Разная выдержка', 'Mixed exposures')
+    : ((album.list.ways || []).find(w => p.name.endsWith('-' + w.id + '.jpg')) || { label: '' }).label;
 
   const view = photoViewer({
     // Forward can ask for a picture before the first listing is here
@@ -2070,12 +2072,12 @@ PAGES.camera = root => {
   function tileFor(p) {
     const key = photoKey(p);
     if (tiles.has(key)) return tiles.get(key);
-    const img = h('img', { alt: '' }), sabre = /-sabre\.jpg$/.test(p.name);
+    const img = h('img', { alt: '' }), mark = /-sabre\.jpg$/.test(p.name) ? 'Sabre' : /-mixed\.jpg$/.test(p.name) ? 'HDR' : '';
     const open = h('button.open', {
-      'aria-label': [T('Снимок ', 'Photo ') + fullWhen(p.time), bytes(p.size), sabre && 'Sabre'].filter(Boolean).join(', '),
+      'aria-label': [T('Снимок ', 'Photo ') + fullWhen(p.time), bytes(p.size), mark].filter(Boolean).join(', '),
       onclick: () => view.open(p.name),
     }, img);
-    const tile = h('div.shot', open, sabre && h('span.mark', { 'aria-hidden': 'true' }, 'Sabre'));
+    const tile = h('div.shot', open, mark && h('span.mark', { 'aria-hidden': 'true' }, mark));
     Object.assign(tile, { key, photo: p.name, img, open, tries: 0, lost: false });
     shape(tile, p);
     if (album.small.has(key)) img.src = album.small.get(key);
@@ -2102,6 +2104,24 @@ PAGES.camera = root => {
         const b = h('button', { onclick: () => take(w), disabled: !!album.taking || !c.installed }, w.id === 'light' ? T('Снять со вспышкой', 'Take with the flash') : T('Снять с ', 'Take with ') + w.label);
         return b;
       }));
+    }
+    if (c.mode && c.mode !== modeShown) {
+      modeShown = c.mode;
+      const choice = h('select', { 'aria-label': T('Режим съёмки', 'Shooting mode'), onchange: async e => {
+        modeShown = null; // drawn again from what the phone says, also after a refusal
+        await act('camera_mode', { mode: e.target.value }, T('Подействует со следующего открытия камеры', 'Takes effect when the camera is next opened'));
+        if (!gone) load();
+      } },
+      [['plain', T('обычный', 'ordinary')], ['sabre', 'Sabre'], ['mixed', T('разная выдержка', 'mixed exposures')]]
+        .map(([id, name]) => h('option', { value: id, selected: id === c.mode }, name)));
+      fill(modeBox, h('label.row', { style: 'margin-top:12px' }, h('span', T('Режим съёмки', 'Shooting mode')), choice),
+        h('p.muted', { style: 'margin-top:6px' }, {
+          plain: T('Все кадры с одной выдержкой. Действует на кнопку «Снять» и клавиши телефона.', 'All frames exposed alike. Holds for “Take a photo” and the phone’s own keys.'),
+          sabre: T('Sabre склеивает кадры на графическом чипе: чище края и меньше зерна. Действует на кнопку «Снять» и клавиши телефона.',
+            'Sabre merges the frames on the graphics chip: cleaner edges and less grain. Holds for “Take a photo” and the phone’s own keys.'),
+          mixed: T('Три последних кадра выдерживаются дольше остальных, склейка Sabre. Рассчитано на яркое окно или лампу в кадре и на съёмку с рук, но выигрыш пока не проверен; ночью на подставке выходит зернистее обычного. Действует на кнопку «Снять» и клавиши телефона.',
+            'The last three frames are exposed longer than the rest, merged by Sabre. Meant for a bright window or lamp in the picture and for shooting by hand, a gain not yet confirmed; on a stand at night it comes out grainier. Holds for “Take a photo” and the phone’s own keys.'),
+        }[c.mode]));
     }
     if (c.lamp && c.lamp !== lampShown) {
       lampShown = c.lamp;
@@ -2186,7 +2206,7 @@ PAGES.camera = root => {
   if (history.state && history.state.photo) history.back();
 
   fill(root, h('div.row.spread.pagehead', h('div', h('h1', T('Камера', 'Camera')), h('p.muted', T('Снимок занимает 15–30 секунд, в темноте дольше; всё это время телефону нужно лежать неподвижно. Нужны права админа.', 'A photo takes 15 to 30 seconds, longer in the dark; the phone has to keep still meanwhile. Needs administrator rights.'))), buttons),
-    lampBox, note, wall);
+    modeBox, lampBox, note, wall);
   if (album.list) render();
   else { fill(note, loading()); render(); }
   load();
