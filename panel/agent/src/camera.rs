@@ -4,7 +4,7 @@
 //! If it can light up the dark, a file "lamp" beside it says when: "off", "focus" (while the lens looks) or "picture"
 //! (to the end of the picture). The page changes the word; without the file it offers no such choice.
 //! The same with a file "mode": how a picture is taken when no way is asked for, the phone's own keys included:
-//! "plain", "sabre", or "mixed" (frames of different exposure in one picture).
+//! "plain", "sabre", "hdr" (a few much darker frames save what is very bright) or "mixed" (a few longer ones for the shadows).
 //! The page shows the photos as a grid of small pictures, see thumbs.rs.
 use crate::manage::own_unit;
 use crate::thumbs;
@@ -23,7 +23,7 @@ const WAYS: &str = "/opt/phone-camera/ways";
 const LAMP: &str = "/opt/phone-camera/lamp";
 const LAMPS: [&str; 3] = ["off", "focus", "picture"];
 const MODE: &str = "/opt/phone-camera/mode";
-const MODES: [&str; 3] = ["plain", "sabre", "mixed"];
+const MODES: [&str; 4] = ["plain", "sabre", "hdr", "mixed"];
 /// a picture travels in one answer, so a stray huge file must not
 pub const LARGEST: u64 = 24 << 20;
 /// width and height already read from the headers, by the name the small picture is kept under
@@ -194,7 +194,7 @@ mod tests {
     fn a_setting_is_changed_only_where_there_is_one() {
         let dir = std::env::temp_dir().join(format!("pp-setting-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, words) in [("lamp", &LAMPS), ("mode", &MODES)] {
+        for (name, words) in [("lamp", &LAMPS[..]), ("mode", &MODES[..])] {
             let file = dir.join(name);
             assert_eq!(setting(&file, words), None);
             assert!(choose(&file, words, words[1], name).is_err() && !file.exists());

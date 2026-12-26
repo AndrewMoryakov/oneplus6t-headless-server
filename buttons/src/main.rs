@@ -12,6 +12,8 @@
 //! phone-buttons sleep [on|off]: whether holding power puts the phone to sleep. Off by default: asleep it answers nobody.
 //! With the camera driver loaded it stays awake all the same, unless the file says "on camera" (written by hand, for a trial).
 //! phone-buttons themes | theme ID | play ID: list the sets of sounds, choose one, play a few of its sounds.
+//! phone-buttons signals | signal EVENT sound|buzz VALUE | try EVENT: what sounds and buzzes on each event, change it,
+//! have the phone give one event's signal as it is set.
 //! phone-buttons stay [on|off]: "on" keeps the camera open after a picture, the pictures are developed meanwhile; "off" is
 //! the default.
 //!
@@ -19,6 +21,7 @@
 //! f.ready (it can shoot at once), f.go and f.stop (ours), f.shutter (exposure begins), f.taken (the last frame is in).
 //! With STAY=1 the same program takes picture after picture: it removes f.go when it gets ready for the next one, and
 //! f.full says that the pictures waiting to be developed leave no room for another.
+mod signals;
 mod sound;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -130,7 +133,7 @@ fn mode(place: usize) {
     // "CHOSEN APPLIED": performance is kept but not at work while there is no charger, one longer buzz more says so
     let held = done && Command::new(MODE).arg("status").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().nth(1).is_some_and(|m| m != name));
     println!("mode {name}{}", if !done { ": failed" } else if held { ": waits for the charger" } else { "" });
-    buzz(if !done { &[300] } else if held { &[40, 40, 40, 300] } else { pulses });
+    if on("mode").1 { buzz(if !done { &[300] } else if held { &[40, 40, 40, 300] } else { pulses }) }
 }
 
 /// Between the pulses of a signal
@@ -175,6 +178,49 @@ fn as_user(program: &str) -> Command {
     c.uid(USER).gid(USER).env("XDG_RUNTIME_DIR", format!("/run/user/{USER}")).env("HOME", "/home/user").stdin(Stdio::null()).stderr(Stdio::null());
     c
 }
+fn settings() -> String { std::fs::read_to_string(signals::FILE).unwrap_or_default() }
+/// Whether an event sounds, whether it buzzes
+fn on(id: &str) -> (bool, bool) { let (sound, buzz) = signals::of(&settings(), id); (sound != "-", buzz != "-") }
+/// The sound and the buzz of an event, as the owner has set them; read each time, so a change takes hold at once
+fn signal(audio: &mut Audio, id: &str) {
+    let (sound, motor) = signals::of(&settings(), id);
+    if sound != "-" { audio.play(sound) }
+    // the camera may be closed in the middle of a burst: its own buzz, if one is chosen, would be in the frames
+    if !signals::pulses(motor).is_empty() && !(matches!(id, "open" | "close") && taking()) { buzz(signals::pulses(motor)) }
+}
+/// Frames are coming in or about to: from the press that reached the camera, whoever made it, to the last of them
+fn taking() -> bool { (exists("go") || exists("shutter")) && !exists("taken") && photo_lock().is_none() }
+/// Whether a charger or a computer gives power; None where the phone does not tell
+fn powered() -> Option<bool> {
+    std::fs::read_dir("/sys/class/power_supply").ok()?.flatten().map(|e| e.path())
+        .filter(|p| std::fs::read_to_string(p.join("type")).is_ok_and(|t| t.trim() != "Battery"))
+        .filter_map(|p| std::fs::read_to_string(p.join("online")).ok().map(|t| t.trim() != "0"))
+        .reduce(|a, b| a || b)
+}
+/// One event's signal as it is set, given to the end: for the panel's "listen"
+fn try_event(id: &str) -> Result<(), String> {
+    signals::event(id).ok_or("no such event")?;
+    // a buzz would be in the frames, or pass for a shaking hand while the camera waits to take them
+    if photo_lock().is_none() && !exists("taken") { return Err("the camera is at work".into()) }
+    let (sound, motor) = signals::of(&settings(), id);
+    if sound == "-" && matches!(motor, "-") { return Err("this event is silent".into()) }
+    let mut audio = Audio { sink: SPEAKER, level: 0, checked: None };
+    audio.look();
+    let (name, pulses, gap) = match id {
+        "volume" => (format!("level{:02}", audio.level.max(1)), vec![], CLOSE),
+        "charge" => (format!("level{:02}", (charge() * sound::LEVELS / 100).clamp(1, sound::LEVELS)), if motor == "-" { vec![] } else { self::pulses(charge(), online()) }, APART),
+        "mode" => (String::new(), vec![40, 40], CLOSE),
+        _ => (sound.to_owned(), signals::pulses(motor).to_vec(), CLOSE),
+    };
+    let mut playing = None;
+    if sound != "-" {
+        if audio.checked.is_none() { return Err("the sound server does not answer".into()) }
+        if audio.level == 0 { return Err("the volume is zero".into()) }
+        playing = Some(as_user("paplay").args(["--latency-msec=30", "-d", audio.sink, &format!("{SOUNDS}/{}/{name}.wav", theme())]).spawn().map_err(|e| e.to_string())?);
+    }
+    if !pulses.is_empty() { pulse(&pulses, gap) }
+    match playing.map(|mut c| c.wait()) { Some(Ok(done)) if !done.success() => Err("the sound did not play".into()), _ => Ok(()) }
+}
 fn theme() -> &'static str {
     let chosen = std::fs::read_to_string(THEME).unwrap_or_default();
     sound::THEMES.iter().find(|t| t.0 == chosen.trim()).unwrap_or(&sound::THEMES[0]).0
@@ -200,7 +246,7 @@ fn demo(id: &str) -> Result<(), String> {
     audio.look();
     if audio.checked.is_none() { return Err("the sound server does not answer".into()) }
     if audio.level == 0 { return Err("the volume is zero".into()) }
-    for name in ["open", "shutter", "close", "level02", "level05", "level08", "level11"] {
+    for name in ["open", "shutter", "ready", "close", "level02", "level05", "level08", "level11"] {
         let file = format!("{SOUNDS}/{id}/{name}.wav");
         if !as_user("paplay").args(["--latency-msec=30", "-d", audio.sink, &file]).status().is_ok_and(|s| s.success()) { return Err(format!("could not play {name}")) }
     }
@@ -241,21 +287,28 @@ impl Audio {
         let _ = as_user("pactl").args(["set-sink-volume", self.sink, &format!("{}%", percent(self.level))]).status();
         println!("volume {} of {}", self.level, sound::LEVELS);
         // silence cannot be heard: the motor says it
-        if self.level == 0 { buzz(&[25]) } else { self.play(&format!("level{:02}", self.level)) }
+        // at zero the motor is the only way to say so
+        if self.level == 0 { buzz(&[25]) } else if on("volume").0 { self.play(&format!("level{:02}", self.level)) }
     }
 }
 
-struct Shot { child: Child, lines: std::sync::mpsc::Receiver<String>, begun: Instant, ready: bool, go: bool, shutter: bool, taken: bool, saved: bool, stopped: bool, busy: bool, stay: bool }
+struct Shot { child: Child, lines: std::sync::mpsc::Receiver<String>, begun: Instant, ready: bool, go: bool, shutter: bool, taken: bool, saved: bool, stopped: bool, busy: bool, lost: bool, stay: bool }
 impl Shot {
-    fn heard(&mut self, l: &str) {
+    /// the signal this line calls for
+    fn heard(&mut self, l: &str) -> Option<&'static str> {
         self.saved |= l.starts_with("photo ");
         self.busy |= l == BUSY;
+        if l.starts_with("photo ") { return Some("ready") }
         // the program goes on to the next picture, so a lost one has to be told at once
-        if self.stay && l.starts_with("error: ") && l != BUSY { buzz(&[60, 60, 60]) }
+        let lost = self.stay && l.starts_with("error: ") && l != BUSY;
+        self.lost |= lost;
+        lost.then_some("failed")
     }
+    /// between the press that reached the camera and the last frame: no sound but the shutter's then
+    fn exposing(&self) -> bool { self.go && !self.taken }
 }
 /// `others`: somebody else's picture, the panel's for one, holds the camera
-struct Camera { open: bool, want: bool, shot: Option<Shot>, last: Instant, failed: u32, after: Instant, others: bool }
+struct Camera { open: bool, want: bool, shot: Option<Shot>, last: Instant, failed: u32, after: Instant, others: bool, owed: Vec<&'static str> }
 fn mark(n: &str) -> String { format!("{SHOT_DIR}/f.{n}") }
 fn exists(n: &str) -> bool { std::path::Path::new(&mark(n)).exists() }
 impl Camera {
@@ -268,7 +321,7 @@ impl Camera {
                 let (tx, lines) = std::sync::mpsc::channel();
                 let out = child.stdout.take().unwrap();
                 std::thread::spawn(move || for l in BufReader::new(out).lines().map_while(Result::ok) { println!("camera: {l}"); if tx.send(l).is_err() { break } });
-                self.shot = Some(Shot { child, lines, begun: Instant::now(), ready: false, go: false, shutter: false, taken: false, saved: false, stopped: false, busy: false, stay });
+                self.shot = Some(Shot { child, lines, begun: Instant::now(), ready: false, go: false, shutter: false, taken: false, saved: false, stopped: false, busy: false, lost: false, stay });
             }
             Err(e) => { println!("camera: {e}"); self.failed += 1 }
         }
@@ -276,27 +329,36 @@ impl Camera {
     fn toggle(&mut self, audio: &mut Audio) {
         self.open = !self.open;
         println!("camera {}", if self.open { "opens" } else { "closes" });
-        audio.play(if self.open { "open" } else { "close" });
+        signal(audio, if self.open { "open" } else { "close" });
         (self.want, self.failed, self.last, self.others) = (false, 0, Instant::now(), false);
         self.after = Instant::now();
     }
     /// Before the camera is ready a press is kept; while the last picture is being worked on, or somebody else's holds the
-    /// camera, two short buzzes say "not yet"
-    fn press(&mut self) {
+    /// camera, it is refused. Returns the event to signal
+    fn press(&mut self) -> Option<&'static str> {
         self.last = Instant::now();
         match &self.shot {
-            Some(s) if s.go => if s.taken { buzz(&[20, 20]) },
+            Some(s) if s.go => s.taken.then_some("busy"),
             // a press kept now would take a picture many seconds later
-            Some(s) if s.busy || s.stay && (s.stopped || exists("full")) => buzz(&[20, 20]),
-            _ if self.others => buzz(&[20, 20]),
-            _ => self.want = true
+            Some(s) if s.busy || s.stay && (s.stopped || exists("full")) => Some("busy"),
+            _ if self.others => Some("busy"),
+            _ => (!std::mem::replace(&mut self.want, true)).then_some("pressed"),
         }
     }
-    /// Called many times a second while the camera is at work
+    /// What became due while nothing may sound or buzz is given when the frames are in
+    fn settle(&mut self, audio: &mut Audio) {
+        if self.owed.is_empty() || self.shot.as_ref().is_some_and(Shot::exposing) || taking() { return }
+        for id in std::mem::take(&mut self.owed) { println!("signal: {id}"); signal(audio, id) }
+    }
     fn tick(&mut self, audio: &mut Audio) {
+        self.work(audio);
+        self.settle(audio);
+    }
+    /// Called many times a second while the camera is at work
+    fn work(&mut self, audio: &mut Audio) {
         if self.open && self.last.elapsed() > REST && !self.want { println!("two minutes of rest"); self.toggle(audio) }
         if self.shot.is_none() && self.open && Instant::now() >= self.after {
-            if self.failed >= 2 { println!("the camera does not start"); buzz(&[60, 60, 60]); self.toggle(audio); return }
+            if self.failed >= 2 { println!("the camera does not start"); signal(audio, "failed"); self.toggle(audio); return }
             self.start()
         }
         let Some(s) = &mut self.shot else { return };
@@ -308,17 +370,17 @@ impl Camera {
             // photo.sh clears the directory when it starts, so before "ready" the mark may have to be made again
             if !s.stopped || !s.ready && !exists("stop") { s.stopped = true; let _ = File::create(mark("stop")); }
         }
-        if self.open && self.want && s.ready && !s.go && !s.stopped { self.want = false; s.go = File::create(mark("go")).is_ok(); s.begun = Instant::now() }
-        if s.go && !s.shutter && exists("shutter") { s.shutter = true; println!("shutter {:.2} s after the press reached it", s.begun.elapsed().as_secs_f32()); audio.play("shutter") }
-        if s.shutter && !s.taken && exists("taken") { s.taken = true; self.last = Instant::now(); println!("taken after {:.2} s", s.begun.elapsed().as_secs_f32()); buzz(&[70]) }
-        while let Ok(l) = s.lines.try_recv() { s.heard(&l) }
+        if self.open && self.want && s.ready && !s.go && !s.stopped { self.want = false; s.go = File::create(mark("go")).is_ok(); s.lost = false; s.begun = Instant::now() }
+        if s.go && !s.shutter && exists("shutter") { s.shutter = true; println!("shutter {:.2} s after the press reached it", s.begun.elapsed().as_secs_f32()); signal(audio, "shutter") }
+        if s.shutter && !s.taken && exists("taken") { s.taken = true; self.last = Instant::now(); println!("taken after {:.2} s", s.begun.elapsed().as_secs_f32()); signal(audio, "taken") }
+        while let Ok(l) = s.lines.try_recv() { self.owed.extend(s.heard(&l)) }
         // a refused photo.sh is gone at once: one that is ready, or still there after a second, has the camera itself
         if !s.busy && (s.ready || s.begun.elapsed() > Duration::from_secs(1)) { self.others = false }
         if let Ok(Some(_)) = s.child.try_wait() {
-            while let Ok(l) = s.lines.recv() { s.heard(&l) } // to the end of its output
+            while let Ok(l) = s.lines.recv() { self.owed.extend(s.heard(&l)) } // to the end of its output
             // somebody else is shooting: wait for them, and keep no press for the time after
-            if s.busy { self.after = Instant::now() + Duration::from_secs(1); self.others = true; if std::mem::take(&mut self.want) { buzz(&[20, 20]) } }
-            else if s.saved { self.failed = 0 } else if s.go { println!("no picture"); buzz(&[60, 60, 60]); self.failed += 1 } else if self.open && !s.stopped { self.failed += 1 }
+            if s.busy { self.after = Instant::now() + Duration::from_secs(1); self.others = true; if std::mem::take(&mut self.want) { signal(audio, "busy") } }
+            else if s.saved { self.failed = 0 } else if s.go { println!("no picture"); if !s.lost { self.owed.push("failed") } self.failed += 1 } else if self.open && !s.stopped { self.failed += 1 }
             if !s.busy { self.last = self.last.max(Instant::now() - REST / 2) }
             self.shot = None;
             unlight(LAMP_MARK, LEDS, PHOTO_LOCK); // it may have been killed
@@ -402,8 +464,7 @@ fn unlight(mark: &str, leds: &str, lock: &str) {
 }
 fn refuse(audio: &mut Audio, why: &str) {
     println!("stays awake: {why}");
-    audio.play("refuse");
-    buzz(&[300, 300]);
+    signal(audio, "awake");
 }
 /// Whether a key was pressed or let go within this time; what came is thrown away
 fn any_key(keys: &mut [File], within: Duration) -> bool {
@@ -442,8 +503,7 @@ fn sleep(audio: &mut Audio, keys: &mut [File], test: bool) {
     if let Some(why) = in_use(&processes()) { return refuse(audio, why) }
     let Some(_held) = photo_lock() else { return refuse(audio, "a picture is being taken") };
     println!("falls asleep");
-    audio.play("sleep");
-    buzz(&[250, 60]);
+    signal(audio, "sleep");
     if test { return println!("test: not really") }
     if any_key(keys, Duration::from_millis(1500)) { return println!("stays awake: a key was pressed") }
     if let Some(why) = in_use(&processes()) { return refuse(audio, why) } // somebody may have logged in meanwhile
@@ -482,11 +542,12 @@ fn pulses(charge: usize, online: bool) -> Vec<u16> {
 fn report(audio: &mut Audio) {
     let (charge, online) = (charge(), online());
     println!("battery {charge}%, network {}", if online { "there" } else { "missing" });
+    let (sounds, buzzes) = on("charge");
     let told = pulses(charge, online);
-    if !TELLING.swap(true, Ordering::SeqCst) {
+    if buzzes && !TELLING.swap(true, Ordering::SeqCst) {
         std::thread::spawn(move || { pulse(&told, APART); TELLING.store(false, Ordering::SeqCst) });
     }
-    audio.play(&format!("level{:02}", (charge * sound::LEVELS / 100).clamp(1, sound::LEVELS)));
+    if sounds { audio.play(&format!("level{:02}", (charge * sound::LEVELS / 100).clamp(1, sound::LEVELS))) }
 }
 
 fn main() {
@@ -506,8 +567,17 @@ fn main() {
             _ => { println!("error: on or off"); std::process::exit(1) }
         },
         Some("play") => if let Err(e) = demo(id) { println!("error: {e}"); std::process::exit(1) } else { return },
+        Some("signals") => return print!("{}", signals::listing(&settings())),
+        Some("signal") => {
+            let word = |n: usize| a.get(n).map_or("", String::as_str);
+            if let Err(e) = signals::changed(&settings(), id, word(3), word(4)).and_then(|t| keep(signals::FILE, &t)) { println!("error: {e}"); std::process::exit(1) }
+            return;
+        }
+        Some("try") => if let Err(e) = try_event(id) { println!("error: {e}"); std::process::exit(1) } else { return },
         Some("sounds") => return write_sounds(id).unwrap(), // sounds DIRECTORY: only write them
-        _ => {}
+        None | Some("test") => {}
+        // a mistyped word must not start a second service that fights for the keys
+        Some(_) => { println!("error: no such command"); std::process::exit(1) }
     }
     write_sounds(SOUNDS).unwrap();
     // before the keys: it matters without them too
@@ -526,10 +596,11 @@ fn main() {
     // a camera left waiting by an earlier run of this program would stay on for minutes and keep the next one out
     if exists("wait") && (!exists("go") || exists("stay")) { println!("closing a camera left open"); let _ = File::create(mark("stop")); }
     let mut audio = Audio { sink: SPEAKER, level: 8, checked: None };
-    let mut camera = Camera { open: false, want: false, shot: None, last: Instant::now(), failed: 0, after: Instant::now(), others: false };
+    let mut camera = Camera { open: false, want: false, shot: None, last: Instant::now(), failed: 0, after: Instant::now(), others: false, owed: vec![] };
     let (mut power, mut stepped, begun) = (Power::default(), Instant::now(), Instant::now());
     let slept = || std::fs::read_to_string(SLEPT).unwrap_or_default();
     let (mut sleeps_seen, mut woke) = (slept(), None::<Instant>);
+    let (mut fed, mut looked) = (powered(), Instant::now());
     loop {
         let mut fds: Vec<PollFd> = keys.iter().map(|k| PollFd { fd: k.as_raw_fd(), events: 1, back: 0 }).collect();
         let busy = camera.open || camera.shot.is_some();
@@ -559,8 +630,7 @@ fn main() {
             power.forget();
             println!("awake again");
             audio.checked = None;
-            audio.play("wake");
-            buzz(&[60, 60, 250]);
+            signal(&mut audio, "wake");
         }
         let waking = woke.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
         let mut presses: Vec<Press> = vec![];
@@ -568,7 +638,7 @@ fn main() {
             match (key, value) {
                 (SLIDER, v @ 0..=2) => mode(v as usize),
                 (KEY_POWER, _) if !waking => presses.extend(power.key(value, begun.elapsed())),
-                (KEY_VOLUMEUP | KEY_VOLUMEDOWN, 1) if camera.open => camera.press(),
+                (KEY_VOLUMEUP | KEY_VOLUMEDOWN, 1) if camera.open => if let Some(id) = camera.press() { signal(&mut audio, id) },
                 // held down: a step every fifth of a second
                 (KEY_VOLUMEUP | KEY_VOLUMEDOWN, v @ (1 | 2)) if !camera.open && (v == 1 || stepped.elapsed() > Duration::from_millis(200)) => { stepped = Instant::now(); audio.step(key == KEY_VOLUMEUP) }
                 _ => {}
@@ -593,6 +663,12 @@ fn main() {
                 Press::TooLong if sleeps() => buzz(&[20, 20]),
                 _ => {}
             }
+        }
+        if looked.elapsed() >= Duration::from_secs(2) {
+            looked = Instant::now();
+            let now = powered();
+            if let (Some(was), Some(is)) = (fed, now) { if was != is { camera.owed.push(if is { "plugged" } else { "unplugged" }) } }
+            fed = now.or(fed);
         }
         camera.tick(&mut audio);
     }
@@ -706,23 +782,62 @@ mod tests {
             let (tx, lines) = std::sync::mpsc::channel();
             if let Some(l) = says { tx.send(l.to_string()).unwrap() }
             let child = Command::new(program[0]).args(&program[1..]).spawn().unwrap();
-            Shot { child, lines, begun: Instant::now() - ms(age), ready: false, go: false, shutter: false, taken: false, saved: false, stopped: false, busy: false, stay: false }
+            Shot { child, lines, begun: Instant::now() - ms(age), ready: false, go: false, shutter: false, taken: false, saved: false, stopped: false, busy: false, lost: false, stay: false }
         };
         let mut audio = Audio { sink: SPEAKER, level: 0, checked: None };
         // pressed before anybody knew: dropped when the camera turns out to be taken
-        let mut camera = Camera { open: true, want: true, shot: Some(shot(&["true"], Some(BUSY), 0)), last: Instant::now(), failed: 0, after: Instant::now(), others: false };
+        let mut camera = Camera { open: true, want: true, shot: Some(shot(&["true"], Some(BUSY), 0)), last: Instant::now(), failed: 0, after: Instant::now(), others: false, owed: vec![] };
         while camera.shot.is_some() { camera.tick(&mut audio) }
         assert!(!camera.want && camera.failed == 0);
         // between the tries
-        camera.press();
+        assert_eq!(camera.press(), Some("busy"));
         assert!(!camera.want);
         // a try that lasts has the camera: presses are kept again
         camera.shot = Some(shot(&["sleep", "5"], None, 2000));
         camera.tick(&mut audio);
-        camera.press();
+        // kept once: a second press must not sound like a second picture
+        assert_eq!((camera.press(), camera.press()), (Some("pressed"), None));
         assert!(camera.want);
         let mut left = camera.shot.take().unwrap().child;
         let _ = (left.kill(), left.wait());
+    }
+
+    #[test]
+    fn ready_waits_while_the_next_picture_is_taken() {
+        let (tx, lines) = std::sync::mpsc::channel();
+        let child = Command::new("sleep").arg("5").spawn().unwrap();
+        let mut shot = Shot { child, lines, begun: Instant::now(), ready: true, go: true, shutter: false, taken: false, saved: false, stopped: false, busy: false, lost: false, stay: true };
+        assert!(shot.heard("photo /a.jpg") == Some("ready") && shot.saved && shot.heard("processing").is_none());
+        assert_eq!((shot.heard("error: processing failed"), shot.heard(BUSY)), (Some("failed"), None));
+        tx.send("photo /b.jpg".to_string()).unwrap();
+        let mut audio = Audio { sink: SPEAKER, level: 0, checked: None };
+        let mut camera = Camera { open: false, want: false, shot: Some(shot), last: Instant::now(), failed: 0, after: Instant::now(), others: false, owed: vec![] };
+        // the frames are still coming in: kept
+        camera.shot.as_mut().unwrap().stopped = true;
+        camera.tick(&mut audio);
+        assert_eq!(camera.owed, ["ready"]);
+        camera.shot.as_mut().unwrap().taken = true;
+        camera.settle(&mut audio);
+        assert!(camera.owed.is_empty());
+        let mut left = camera.shot.take().unwrap().child;
+        let _ = (left.kill(), left.wait());
+    }
+
+    /// The camera program says why and ends: one signal for the lost picture, not one for each
+    #[test]
+    fn a_lost_picture_is_told_once() {
+        for (line, stay) in [(Some("error: the camera gave no frames"), true), (None, true), (Some("error: processing failed"), false)] {
+            let (tx, lines) = std::sync::mpsc::channel();
+            let mut child = Command::new("true").spawn().unwrap();
+            child.wait().unwrap();
+            let shot = Shot { child, lines, begun: Instant::now(), ready: true, go: true, shutter: false, taken: false, saved: false, stopped: false, busy: false, lost: false, stay };
+            line.map(|l| tx.send(l.to_string()).unwrap());
+            drop(tx);
+            let mut audio = Audio { sink: SPEAKER, level: 0, checked: None };
+            let mut camera = Camera { open: false, want: false, shot: Some(shot), last: Instant::now(), failed: 0, after: Instant::now(), others: false, owed: vec![] };
+            camera.work(&mut audio);
+            assert_eq!(camera.owed, ["failed"], "{line:?} stay {stay}");
+        }
     }
 
     #[test]
@@ -742,6 +857,8 @@ mod tests {
         unlight(&mark, &leds, &lock); // a camera at work
         assert!(lit("white:flash"));
         drop(camera);
+        // a program another test is just starting holds a copy of every open file for a moment
+        while lock_at(&lock).is_none() { std::thread::sleep(ms(1)) }
         unlight(&mark, &leds, &lock);
         assert!(!lit("white:flash") && lit("green:status") && !std::path::Path::new(&mark).exists());
         std::fs::remove_dir_all(dir).unwrap();

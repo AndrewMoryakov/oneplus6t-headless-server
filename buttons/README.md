@@ -8,6 +8,8 @@ without dependencies, it runs on the phone as root.
 - **A volume key** takes a picture while the camera is open. The motor buzzes when
   the last frame is in and the phone may move again. While somebody else's picture
   holds the camera (the panel's, say) a press gets two short buzzes and is dropped.
+  When the picture has been processed and saved, two soft high notes say it is
+  ready; while the next one is being taken they wait for its last frame.
 - **Volume keys** otherwise set the speaker: 12 levels, each with its own note,
   and a short buzz for silence.
 - **Power once** says how the phone is doing and changes nothing: one to four short
@@ -51,6 +53,29 @@ phone-buttons sounds DIR      # only write the WAV files
 ```
 
 The panel has the same settings on its System page, except `stay` and `sleep`.
+
+## What sounds and buzzes on each event
+
+The signals above are what you get without settings. Each event can be given another
+sound or buzz, or none:
+
+```sh
+phone-buttons signals                        # the events, what they do now, what there is to choose from
+phone-buttons signal pressed sound level07   # a note when a press for a picture is taken
+phone-buttons signal taken buzz -            # no buzz when the frames are in
+phone-buttons try ready                      # give that event's signal once
+```
+
+The events: `open`, `pressed`, `shutter`, `taken`, `ready`, `failed`, `busy`, `close`,
+`volume`, `charge`, `mode`, `plugged`, `unplugged` (a charger comes or goes, silent
+by default), `sleep`, `wake`, `awake` (cannot fall asleep). The settings are lines in
+`/etc/phone-buttons/signals` and take hold at once.
+
+Some things are not offered. `shutter` has no buzz, it would blur the frames, and
+`pressed` has none, the camera would take it for a shaking hand. The volume notes,
+the charge report and the slider's buzzes are counted, so they are on or off as a
+whole. The buzzes of holding power for sleep stay. `try` refuses while the camera
+is open or shooting.
 
 ## The camera is not included
 

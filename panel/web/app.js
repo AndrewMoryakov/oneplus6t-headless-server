@@ -1405,6 +1405,29 @@ PAGES.system = root => {
   const soundErrors = {
     'the volume is zero': T('Громкость телефона на нуле, прибавьте её кнопкой на телефоне', 'The phone’s volume is zero, turn it up with its key'),
     'the sound server does not answer': T('Звук на телефоне сейчас не работает', 'Sound does not work on the phone at the moment'),
+    'the camera is at work': T('Камера открыта или снимает: проверка возможна после снимка или закрытия камеры', 'The camera is open or shooting: try after the picture or once the camera is closed'),
+    'this event is silent': T('Для этого события всё выключено', 'Nothing is set for this event'),
+  };
+  const eventNames = {
+    open: T('Камера открылась', 'The camera opens'), pressed: T('Нажатие на съёмку принято', 'A press for a picture is taken'),
+    shutter: T('Началась съёмка кадров', 'The frames begin'), taken: T('Кадры сняты, идёт обработка', 'Frames are in, processing'),
+    ready: T('Снимок готов', 'The picture is ready'), failed: T('Снимок не получился', 'The picture failed'),
+    busy: T('Нажатие не принято, камера занята', 'A press is refused, the camera is busy'), close: T('Камера закрылась', 'The camera closes'),
+    volume: T('Изменилась громкость', 'The volume changes'), charge: T('Заряд по нажатию питания', 'The charge, on a press of power'),
+    mode: T('Переключили ползунок режимов', 'The mode slider is moved'), plugged: T('Подключили зарядку', 'A charger is connected'),
+    unplugged: T('Отключили зарядку', 'The charger is disconnected'), sleep: T('Телефон засыпает', 'The phone falls asleep'),
+    wake: T('Телефон проснулся', 'The phone wakes'), awake: T('Телефон не может уснуть', 'The phone cannot fall asleep'),
+  };
+  const eventGroups = [
+    [T('Съёмка и обработка', 'Taking and processing'), ['open', 'pressed', 'shutter', 'taken', 'ready', 'failed', 'busy', 'close']],
+    [T('Кнопки', 'Keys'), ['volume', 'charge', 'mode']],
+    [T('Зарядка и сон', 'Charger and sleep'), ['plugged', 'unplugged', 'sleep', 'wake', 'awake']],
+  ];
+  const signalWords = {
+    sound: { '-': T('без звука', 'no sound'), open: T('открытие', 'opening'), close: T('закрытие', 'closing'), shutter: T('щелчок', 'click'), ready: T('две ноты', 'two notes'),
+      sleep: T('засыпание', 'falling asleep'), wake: T('пробуждение', 'waking'), refuse: T('отказ', 'refusal'), level03: T('низкая нота', 'low note'), level07: T('средняя нота', 'middle note'), level11: T('высокая нота', 'high note') },
+    buzz: { '-': T('без вибрации', 'no buzz'), tick: T('тик', 'tick'), short: T('короткая', 'short'), two: T('две коротких', 'two short'), three: T('три коротких', 'three short'),
+      long: T('длинная', 'long'), longs: T('две длинных', 'two long'), fall: T('длинная и короткая', 'long and short'), rise: T('две коротких и длинная', 'two short and a long') },
   };
   const loadSounds = async () => {
     const c = await act('sounds', {});
@@ -1430,7 +1453,37 @@ PAGES.system = root => {
         plays.push(play);
         return h('tr', h('td', name, ' ', t.chosen && h('span.tag', T('сейчас', 'current')), note && h('div.muted', { style: 'font-size:12px' }, note)),
           h('td.actions', play, h('button.small', { disabled: t.chosen, onclick: () => act('sounds_set', { theme: t.id }, T('Тема звуков: ', 'Key sounds: ') + name, loadSounds) }, T('Выбрать', 'Use'))));
-      })));
+      })), signalTable(c.signals, plays));
+  };
+  const signalTable = (signals, plays) => {
+    if (!signals || !signals.events.length) return null;
+    const choice = (event, kind) => {
+      const part = event[kind];
+      if (part.kind === 'none') return h('span.muted', '—');
+      const counted = part.kind === 'count';
+      const values = counted ? ['on', '-'] : signals[kind === 'sound' ? 'sounds' : 'buzzes'];
+      const word = v => counted && v === 'on' ? T('включено', 'on') : counted ? T('выключено', 'off') : signalWords[kind][v] || v;
+      const box = h('select', { 'aria-label': (eventNames[event.id] || event.id) + ', ' + (kind === 'sound' ? T('звук', 'sound') : T('вибрация', 'buzz')),
+        onchange: () => act('signal_set', { id: event.id, kind, value: box.value }, T('Сохранено', 'Saved')).then(loadSounds) },
+        values.map(v => h('option', { value: v, selected: v === part.value }, word(v))));
+      return box;
+    };
+    const row = event => {
+      const play = h('button.small', { onclick: async () => {
+        for (const b of plays) b.disabled = true;
+        try { await call('signal_try', { id: event.id }); } catch (e) { if (e.message !== 'cancelled') toast(soundErrors[e.message] || e.message, true); }
+        for (const b of plays) b.disabled = false;
+      } }, T('Проверить', 'Try'));
+      plays.push(play);
+      return h('tr', h('td', eventNames[event.id] || event.id), h('td', choice(event, 'sound')), h('td', choice(event, 'buzz')), h('td.actions', play));
+    };
+    const known = new Map(signals.events.map(e => [e.id, e]));
+    const rows = eventGroups.flatMap(([title, ids]) => [h('tr', h('th', { colspan: 4 }, title)), ...ids.filter(id => known.has(id)).map(id => row(known.get(id)))]);
+    return h('div.signals', { style: 'margin-top:22px' },
+      h('p.muted', T('Что телефон проигрывает и как вибрирует на каждое событие. Меняется сразу, перезапуск не нужен.', 'What the phone plays and how it buzzes on each event. Takes effect at once.')),
+      table([T('Событие', 'Event'), T('Звук', 'Sound'), T('Вибрация', 'Buzz'), ''], rows),
+      h('p.muted', { style: 'font-size:12px' }, T('У начала кадров и у нажатия нет вибрации: в первом случае она смажет кадры, во втором камера примет её за дрожание рук. «Снимок не получился» остаётся единственным знаком о потерянном снимке. Съёмка и обработка озвучиваются только при съёмке кнопками телефона. Сигналы долгого удержания питания для сна не отключаются.',
+        'No buzz when the frames begin or at the press: the first would blur the frames, the second would look like a shaking hand to the camera. “The picture failed” is the only sign of a lost picture. Taking and processing are signalled for pictures taken with the phone’s keys only. The buzzes of holding power for sleep cannot be turned off.')));
   };
   loadSounds();
   const i = live.state && live.state.info;
@@ -2009,8 +2062,8 @@ PAGES.camera = root => {
   const coming = h('div.shot.coming', h('div', h('span', T('Снимаю…', 'Taking…')), ' ', seconds));
   const tiles = new Map(), days = new Map(), near = new Set();
   let ways = '[]', modeShown = null, lampShown = null, gone = false, asked = 0, pending = 0, busy = 0, clock = null;
-  // a picture of mixed exposures comes from a mode, not from a button: it is not among the ways
-  const way = p => /-mixed\.jpg$/.test(p.name) ? T('Разная выдержка', 'Mixed exposures')
+  // these come from a mode, not from a button: they are not among the ways
+  const way = p => /-hdr\.jpg$/.test(p.name) ? 'HDR' : /-mixed\.jpg$/.test(p.name) ? T('Разная выдержка', 'Mixed exposures')
     : ((album.list.ways || []).find(w => p.name.endsWith('-' + w.id + '.jpg')) || { label: '' }).label;
 
   const view = photoViewer({
@@ -2072,7 +2125,7 @@ PAGES.camera = root => {
   function tileFor(p) {
     const key = photoKey(p);
     if (tiles.has(key)) return tiles.get(key);
-    const img = h('img', { alt: '' }), mark = /-sabre\.jpg$/.test(p.name) ? 'Sabre' : /-mixed\.jpg$/.test(p.name) ? 'HDR' : '';
+    const img = h('img', { alt: '' }), mark = /-sabre\.jpg$/.test(p.name) ? 'Sabre' : /-hdr\.jpg$/.test(p.name) ? 'HDR' : /-mixed\.jpg$/.test(p.name) ? T('Выдержка', 'Mixed') : '';
     const open = h('button.open', {
       'aria-label': [T('Снимок ', 'Photo ') + fullWhen(p.time), bytes(p.size), mark].filter(Boolean).join(', '),
       onclick: () => view.open(p.name),
@@ -2112,15 +2165,17 @@ PAGES.camera = root => {
         await act('camera_mode', { mode: e.target.value }, T('Подействует со следующего открытия камеры', 'Takes effect when the camera is next opened'));
         if (!gone) load();
       } },
-      [['plain', T('обычный', 'ordinary')], ['sabre', 'Sabre'], ['mixed', T('разная выдержка', 'mixed exposures')]]
+      [['plain', T('обычный', 'ordinary')], ['sabre', 'Sabre'], ['hdr', 'HDR'], ['mixed', T('разная выдержка', 'mixed exposures')]]
         .map(([id, name]) => h('option', { value: id, selected: id === c.mode }, name)));
       fill(modeBox, h('label.row', { style: 'margin-top:12px' }, h('span', T('Режим съёмки', 'Shooting mode')), choice),
         h('p.muted', { style: 'margin-top:6px' }, {
           plain: T('Все кадры с одной выдержкой. Действует на кнопку «Снять» и клавиши телефона.', 'All frames exposed alike. Holds for “Take a photo” and the phone’s own keys.'),
           sabre: T('Sabre склеивает кадры на графическом чипе: чище края и меньше зерна. Действует на кнопку «Снять» и клавиши телефона.',
             'Sabre merges the frames on the graphics chip: cleaner edges and less grain. Holds for “Take a photo” and the phone’s own keys.'),
-          mixed: T('Три последних кадра выдерживаются дольше остальных, склейка Sabre. Рассчитано на яркое окно или лампу в кадре и на съёмку с рук, но выигрыш пока не проверен; ночью на подставке выходит зернистее обычного. Действует на кнопку «Снять» и клавиши телефона.',
-            'The last three frames are exposed longer than the rest, merged by Sabre. Meant for a bright window or lamp in the picture and for shooting by hand, a gain not yet confirmed; on a stand at night it comes out grainier. Holds for “Take a photo” and the phone’s own keys.'),
+          hdr: T('Для яркого окна или лампы в кадре: окно берётся из трёх очень коротких кадров, остальное из обычных. Обработка дольше примерно на 15 секунд. Действует на кнопку «Снять» и клавиши телефона.',
+            'For a bright window or lamp in the picture: it is taken from three very short frames, the rest from ordinary ones. Processing takes about 15 seconds longer. Holds for “Take a photo” and the phone’s own keys.'),
+          mixed: T('Три последних кадра длиннее остальных: тени чуть чище. Яркое окно этот режим не спасает, для него есть HDR. Действует на кнопку «Снять» и клавиши телефона.',
+            'The last three frames are longer than the rest: slightly cleaner shadows. It does not save a bright window, HDR does. Holds for “Take a photo” and the phone’s own keys.'),
         }[c.mode]));
     }
     if (c.lamp && c.lamp !== lampShown) {

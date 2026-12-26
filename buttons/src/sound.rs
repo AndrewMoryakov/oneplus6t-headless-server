@@ -77,6 +77,8 @@ pub fn all(s: Style) -> Vec<(String, Vec<u8>)> {
         // falling asleep: three steps down, slow, each softer. Waking: three steps up, quicker. The camera has only two
         ("sleep".into(), Sound::new(1.2).blow(0.0, 1318.5 / s.slide, 1318.5, 0.26, p * 1.5, air, 0.1).blow(0.28, 1318.5, 1046.5, 0.22, p * 2.0, air, 0.1).blow(0.62, 1046.5, 784.0, 0.18, p * 3.0, air, 0.2).wav()),
         ("wake".into(), Sound::new(0.8).blow(0.0, 784.0 * s.slide, 784.0, 0.24, p, air, 0.15).blow(0.13, 784.0, 1046.5, 0.28, p, air, 0.1).blow(0.26, 1046.5, 1318.5, 0.32, p * 1.5, air, 0.0).wav()),
+        // the picture is ready: two clear high notes, apart and soft
+        ("ready".into(), Sound::new(0.8).blow(0.0, 1318.5 * (1.0 + s.slide) / 2.0, 1318.5, 0.18, p * 0.7, air, 0.0).blow(0.18, 1760.0, 1760.0, 0.22, p * 0.8, air, 0.0).wav()),
         // no: the same low note twice
         ("refuse".into(), Sound::new(0.6).blow(0.0, 784.0, 784.0, 0.40, 0.020, air, 0.6).blow(0.22, 784.0, 784.0, 0.40, 0.020, air, 0.6).wav()),
     ];

@@ -47,7 +47,7 @@ const METHODS: &[(&str, Method)] = &[
     ("camera", camera::camera), ("camera_shoot", camera::camera_shoot), ("camera_photo", camera::camera_photo), ("camera_lamp", camera::camera_lamp), ("camera_mode", camera::camera_mode),
     ("camera_thumb", camera::camera_thumb), ("camera_delete", camera::camera_delete),
     ("sounds", sounds::sounds), ("sounds_set", sounds::sounds_set), ("sounds_play", sounds::sounds_play),
-    ("keys_prepare", sounds::keys_prepare),
+    ("keys_prepare", sounds::keys_prepare), ("signal_set", sounds::signal_set), ("signal_try", sounds::signal_try),
     ("modes", modes::modes), ("mode_set", modes::mode_set),
     ("parts", parts::parts), ("part_set", parts::part_set),
     ("mobile", mobile::mobile), ("mobile_numbers", mobile::mobile_numbers), ("mobile_set", mobile::mobile_set),

@@ -21,8 +21,8 @@ screen.
   per line) adds a button for each other way it can shoot. A program that can light up the
   dark keeps a file `lamp` there with `off`, `focus` (the lamp shines while the
   lens looks) or `picture` (to the end of the picture); the page then offers the
-  choice. The same with a file `mode` (`plain`, `sabre` or `mixed`, the last for
-  frames of different exposure): the program follows it when it is started without
+  choice. The same with a file `mode` (`plain`, `sabre`, `hdr` for a very
+  bright window or lamp, or `mixed` for a few longer frames): the program follows it when it is started without
   a way, as the phone's keys start it. No camera program is included here.
   The photos are a grid by day, newest first, and a click opens one over the whole
   window: the others by arrows or swipe, actual size, download, delete. Pictures
@@ -30,8 +30,9 @@ screen.
   only (long side 480 px), which the phone makes once, one at a time, when they are
   first looked at
 - **Phone keys** (on the System page), for the camera and volume keys served by `phone-buttons`
-  (see `buttons/`): choose and hear a set of sounds, and let the camera get ready before
-  the press instead of after it
+  (see `buttons/`): choose and hear a set of sounds, choose what sounds and buzzes on
+  each event (with a button to try it), and let the camera get ready before the press
+  instead of after it
 - **Network**: interfaces, Wi-Fi scan, join and forget, listening ports
 - **Mobile network**: what the SIM is doing (none, PIN, PUK, searching, home,
   roaming, refused), operator, signal, address and traffic, and whether the

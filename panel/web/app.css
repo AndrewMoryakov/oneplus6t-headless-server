@@ -147,6 +147,18 @@ th button { background: none; border: 0; padding: 0; min-height: 0; }
 td.num, th.num { text-align: right; white-space: nowrap; }
 td.actions { white-space: nowrap; text-align: right; }
 td.actions button { margin-left: 4px; }
+/* a row for each event: on a narrow screen its two selectors go under its name, the button stays beside the name */
+@media (max-width: 640px) {
+  .signals thead { display: none; }
+  .signals tr { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 0 6px; border-top: 1px solid var(--line); padding: 6px 0; }
+  .signals td, .signals th { border: 0; padding: 4px 0; min-width: 0; }
+  .signals th { grid-column: 1 / -1; }
+  .signals td:nth-child(1) { grid-area: 1 / 1; }
+  .signals td:nth-child(4) { grid-area: 1 / 2; }
+  .signals td:nth-child(2) { grid-area: 2 / 1; }
+  .signals td:nth-child(3) { grid-area: 2 / 2; }
+  .signals select { width: 100%; min-width: 0; font-size: 14px; }
+}
 tbody tr:hover { background: var(--raised); }
 /* photos: rows of one height with every picture in its own shape, so nothing is cropped and room is kept for them */
 .wall h2 { font-size: 13px; font-weight: 500; color: var(--muted); margin: 18px 0 8px; }
